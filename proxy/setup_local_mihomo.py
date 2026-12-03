@@ -36,6 +36,9 @@ PROVIDER_DIR = CONF_DIR / "providers"
 SYSTEMD_USER_DIR = USER_HOME / ".config" / "systemd" / "user"
 SERVICE_NAME = str(MIHOMO_CFG.get("service_name") or f"{USER_HOME.name}-ai-mihomo.service")
 SERVICE_FILE = SYSTEMD_USER_DIR / SERVICE_NAME
+DNS_SYNC_STEM = SERVICE_NAME.removesuffix(".service") + "-dns-sync"
+DNS_SYNC_SERVICE_FILE = SYSTEMD_USER_DIR / f"{DNS_SYNC_STEM}.service"
+DNS_SYNC_TIMER_FILE = SYSTEMD_USER_DIR / f"{DNS_SYNC_STEM}.timer"
 
 PROXY_PORT = int(MIHOMO_CFG.get("proxy_port") or 27890)
 CTRL_PORT = int(MIHOMO_CFG.get("ctrl_port") or 29090)
@@ -178,6 +181,85 @@ rules:
 """
 
 
+DEFAULT_DNS_BLOCK = """dns:
+  enable: true
+  ipv6: false
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - https://223.5.5.5/dns-query
+    - tls://1.12.12.12"""
+
+
+def _extract_top_section(yaml_txt: str, key: str) -> list[str]:
+    lines = yaml_txt.splitlines()
+    out: list[str] = []
+    capturing = False
+    pat_start = re.compile(rf"^{re.escape(key)}:\s*(#.*)?$")
+    pat_other_top = re.compile(r"^[A-Za-z0-9_-]+:\s*")
+    for ln in lines:
+        if not capturing:
+            if pat_start.match(ln):
+                capturing = True
+                out.append(ln.rstrip())
+        else:
+            if ln and not ln[0].isspace() and not ln.lstrip().startswith("#") and pat_other_top.match(ln):
+                break
+            out.append(ln.rstrip())
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def extract_provider_dns_block(provider_file: Path) -> str:
+    """Inherit `hosts:` and `dns:` (especially private `nameserver-policy:` resolvers) from provider YAML.
+
+    Many Clash subscriptions hide IEPL entry IPs behind private custom TCP/DoH DNS resolvers defined in
+    top-level `dns.nameserver-policy`, which Mihomo ignores inside `proxy-providers` files unless synced
+    into the main `config.yaml`.
+    """
+    if not provider_file.is_file():
+        return f"# BEGIN_PROVIDER_DNS\n{DEFAULT_DNS_BLOCK}\n# END_PROVIDER_DNS"
+    txt = provider_file.read_text(encoding="utf-8", errors="replace")
+    hosts_lines = _extract_top_section(txt, "hosts")
+    dns_lines = _extract_top_section(txt, "dns")
+    if not dns_lines:
+        body = ("\n".join(hosts_lines) + "\n\n" if hosts_lines else "") + DEFAULT_DNS_BLOCK
+        return f"# BEGIN_PROVIDER_DNS\n{body}\n# END_PROVIDER_DNS"
+
+    # Strip fake-ip / tun-only keys so HTTP/SOCKS proxy mode stays clean, and force ipv6: false
+    skip_subkeys = ("enhanced-mode", "fake-ip-range", "fake-ip-filter", "Fake-IP", "listen", "ipv6")
+    cleaned_dns = ["dns:", "  enable: true", "  ipv6: false"]
+    skip_indented_list = False
+    for ln in dns_lines[1:]:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if indent == 2:
+            subkey = stripped.split(":", 1)[0].strip()
+            if subkey == "enable":
+                skip_indented_list = False
+                continue
+            if subkey in skip_subkeys:
+                skip_indented_list = True
+                continue
+            skip_indented_list = False
+            cleaned_dns.append(ln)
+        elif indent > 2:
+            if not skip_indented_list:
+                cleaned_dns.append(ln)
+
+    parts = []
+    if hosts_lines:
+        parts.append("\n".join(hosts_lines))
+    parts.append("\n".join(cleaned_dns))
+    return "# BEGIN_PROVIDER_DNS\n" + "\n\n".join(parts) + "\n# END_PROVIDER_DNS"
+
+
 def build_subscription_config(
     sub_url: str,
     secret: str,
@@ -186,6 +268,7 @@ def build_subscription_config(
     interval_sec: int = 1800,
     cross_region_fallback: bool = False,
 ) -> str:
+    dns_section = extract_provider_dns_block(PROVIDER_DIR / "main_sub.yaml")
     tail = build_sticky_groups_and_rules("main_sub", region, tolerance_ms, interval_sec, cross_region_fallback)
     # Note: provider-level health-check is intentionally disabled (`enable: false`) so Mihomo does NOT
     # probe all 46 multi-country nodes in the background every few minutes and pollute backend logs.
@@ -204,8 +287,7 @@ secret: {yaml_quote(secret)}
 profile:
   store-selected: true
 
-dns:
-  enable: false
+{dns_section}
 
 proxy-providers:
   main_sub:
@@ -230,6 +312,8 @@ def build_local_provider_config(
     interval_sec: int = 1800,
     cross_region_fallback: bool = False,
 ) -> str:
+    prov_file = (CONF_DIR / local_yaml_rel).resolve()
+    dns_section = extract_provider_dns_block(prov_file)
     tail = build_sticky_groups_and_rules("imported_sub", region, tolerance_ms, interval_sec, cross_region_fallback)
     return f"""# Auto-generated 24/7 sticky-{region.upper()} Mihomo config using imported Clash YAML
 mixed-port: {PROXY_PORT}
@@ -244,8 +328,7 @@ secret: {yaml_quote(secret)}
 profile:
   store-selected: true
 
-dns:
-  enable: false
+{dns_section}
 
 proxy-providers:
   imported_sub:
@@ -275,6 +358,29 @@ LimitNOFILE=65535
 WantedBy=default.target
 """
     SERVICE_FILE.write_text(unit, encoding="utf-8")
+
+    py_bin = shutil.which("/usr/bin/python3") or sys.executable
+    script_abs = Path(__file__).resolve()
+    sync_svc = f"""[Unit]
+Description=Sync subscription provider DNS & nameserver-policy into Mihomo config
+
+[Service]
+Type=oneshot
+ExecStart={py_bin} {script_abs} sync-dns
+"""
+    sync_tmr = f"""[Unit]
+Description=Periodic provider DNS sync for {SERVICE_NAME}
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    DNS_SYNC_SERVICE_FILE.write_text(sync_svc, encoding="utf-8")
+    DNS_SYNC_TIMER_FILE.write_text(sync_tmr, encoding="utf-8")
 
 
 def controller_request(secret: str, path: str, method: str = "GET", payload: dict | None = None) -> dict:
@@ -321,6 +427,7 @@ def hot_reload_or_start(mihomo_bin: Path, old_secret: str | None) -> bool:
     write_systemd_unit(mihomo_bin)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "--user", "enable", SERVICE_NAME], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", f"{DNS_SYNC_STEM}.timer"], check=False)
 
     # Zero-downtime hot reload if already running (preserves active streams like running `ar-conpt`)
     if old_secret and is_port_open("127.0.0.1", CTRL_PORT):
@@ -336,6 +443,55 @@ def hot_reload_or_start(mihomo_bin: Path, old_secret: str | None) -> bool:
             return True
         time.sleep(0.5)
     return is_port_open("127.0.0.1", PROXY_PORT)
+
+
+def sync_provider_dns(mihomo_bin: Path | None = None, quiet_unchanged: bool = True) -> bool:
+    if not CONF_FILE.is_file():
+        return False
+    mihomo_bin = mihomo_bin or find_mihomo_bin()
+    if not mihomo_bin:
+        return False
+    cfg_txt = CONF_FILE.read_text(encoding="utf-8", errors="replace")
+    m_path = re.search(r"^\s+path:\s*\"?(\./providers/[^\s\"\n]+)\"?", cfg_txt, re.M)
+    prov_rel = m_path.group(1) if m_path else "./providers/main_sub.yaml"
+    prov_file = (CONF_DIR / prov_rel).resolve()
+    if not prov_file.is_file():
+        return False
+
+    new_block = extract_provider_dns_block(prov_file)
+    pat = re.compile(r"# BEGIN_PROVIDER_DNS\n.*?# END_PROVIDER_DNS", re.S)
+    m_cur = pat.search(cfg_txt)
+    if m_cur and m_cur.group(0) == new_block:
+        if not quiet_unchanged:
+            print("Provider DNS & nameserver-policy already up to date.")
+        return False
+
+    if m_cur:
+        updated_cfg = cfg_txt[: m_cur.start()] + new_block + cfg_txt[m_cur.end() :]
+    else:
+        updated_cfg = re.sub(r"^dns:\n(?:  .*\n)+", new_block + "\n", cfg_txt, count=1, flags=re.M)
+
+    tmp_cfg = CONF_DIR / "config.yaml.tmp"
+    tmp_cfg.write_text(updated_cfg, encoding="utf-8")
+    os.chmod(tmp_cfg, 0o600)
+    val = subprocess.run([str(mihomo_bin), "-t", "-d", str(CONF_DIR), "-f", str(tmp_cfg)], capture_output=True, text=True)
+    if val.returncode != 0:
+        tmp_cfg.unlink(missing_ok=True)
+        print(f"sync-dns validation failed:\n{val.stdout}\n{val.stderr}", file=sys.stderr)
+        return False
+
+    tmp_cfg.replace(CONF_FILE)
+    os.chmod(CONF_FILE, 0o600)
+    sec, _ = read_existing_secret_and_url()
+    if sec and is_port_open("127.0.0.1", CTRL_PORT):
+        try:
+            controller_request(sec, "/configs?force=true", method="PUT", payload={"path": str(CONF_FILE)})
+            q_url = urllib.parse.quote(HEALTHCHECK_URL, safe="")
+            controller_request(sec, f"/group/AI-PROXY/delay?timeout=5000&url={q_url}")
+        except Exception:
+            pass
+    print("Synced updated provider DNS / nameserver-policy into config.yaml and hot-reloaded Mihomo.")
+    return True
 
 
 def probe_targets(proxy_url: str) -> int:
@@ -437,6 +593,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
         return 1
 
     time.sleep(0.5)
+    # If provider file was freshly downloaded on first start, sync its custom DNS/nameserver-policy too
+    sync_provider_dns(mihomo_bin, quiet_unchanged=True)
     try:
         q_url = urllib.parse.quote(HEALTHCHECK_URL, safe="")
         controller_request(secret, f"/group/AI-PROXY/delay?timeout=5000&url={q_url}")
@@ -469,8 +627,14 @@ def cmd_status(_: argparse.Namespace) -> int:
 
 
 def cmd_stop(_: argparse.Namespace) -> int:
+    subprocess.run(["systemctl", "--user", "disable", "--now", f"{DNS_SYNC_STEM}.timer"], check=False)
     subprocess.run(["systemctl", "--user", "disable", "--now", SERVICE_NAME], check=False)
     print(f"Stopped `{SERVICE_NAME}`.")
+    return 0
+
+
+def cmd_sync_dns(_: argparse.Namespace) -> int:
+    sync_provider_dns(quiet_unchanged=True)
     return 0
 
 
@@ -496,6 +660,9 @@ def main() -> int:
 
     s_st = sub.add_parser("status", help="Show active sticky exit node and test AI endpoints")
     s_st.set_defaults(func=cmd_status)
+
+    s_sd = sub.add_parser("sync-dns", help="Sync provider custom DNS / nameserver-policy into config.yaml if updated")
+    s_sd.set_defaults(func=cmd_sync_dns)
 
     s_sp = sub.add_parser("stop", help=f"Stop and disable `{SERVICE_NAME}`")
     s_sp.set_defaults(func=cmd_stop)
