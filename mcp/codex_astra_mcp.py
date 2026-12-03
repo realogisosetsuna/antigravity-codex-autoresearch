@@ -5,11 +5,19 @@ Zero third-party dependencies (Python 3.10+ stdlib only).
 Runs under Antigravity's host Language Server (`ls_core`) outside the terminal sandbox,
 while enforcing strict Codex-side sandboxing (`read-only` or `workspace-write`) on every call
 so Codex never inherits global `danger-full-access`.
-Defaults to GPT-6.2-Astra with `model_reasoning_effort = "ultra"`.
+
+v1.3 Architecture Upgrades:
+- Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
+- Multi-threaded concurrent JSON-RPC dispatch (`ping`, `tools/list`, parallel `astra_*` calls never block).
+- Effort-aware minimum timeout floors (`ultra` >= 1800s, `high/xhigh/max` >= 900s) so accidental small
+  `timeout_sec` arguments from callers never `SIGTERM` Astra mid-reasoning.
+- Real-time JSONL stream tracking, MCP `notifications/progress` heartbeats, optional `background=true`
+  non-blocking launch, and `astra_wait` for polling/recovering in-flight or recent Astra runs losslessly.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -20,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -30,7 +39,7 @@ sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import USER_HOME, load_cluster_config  # noqa: E402
 
 SERVER_NAME = "auto-research-codex"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 DEFAULT_PROTOCOL = "2024-11-05"
 
@@ -39,8 +48,85 @@ DEFAULT_CWD = USER_HOME
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra")
 DEFAULT_EFFORT = os.environ.get("ASTRA_REASONING_EFFORT", "ultra")
 VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"]
-DEFAULT_TIMEOUT_SEC = 900
+DEFAULT_TIMEOUT_SEC = 2400
 MAX_TIMEOUT_SEC = 3600
+
+EFFORT_MIN_TIMEOUT_SEC: dict[str, int] = {
+    "low": 300,
+    "medium": 600,
+    "high": 900,
+    "xhigh": 1200,
+    "max": 1500,
+    "ultra": 1800,
+}
+
+_STDOUT_LOCK = threading.Lock()
+_JOBS_LOCK = threading.Lock()
+_ACTIVE_REQ_LOCK = threading.Lock()
+_ACTIVE_REQ_THREADS: set[threading.Thread] = set()
+
+
+@dataclasses.dataclass
+class AstraJob:
+    job_id: str
+    tool_name: str
+    title: str
+    model: str
+    effort: str
+    cwd: Path
+    sandbox_label: str
+    prompt: str
+    extra_meta: dict[str, Any]
+    timeout_sec: int
+    start_mono: float
+    tmpdir: Path
+    last_msg_path: Path
+    proc: subprocess.Popen[str]
+    done_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    thread_id: str | None = None
+    events_count: int = 0
+    commands_count: int = 0
+    last_activity_mono: float = 0.0
+    last_event_type: str = "starting"
+    event_messages: list[str] = dataclasses.field(default_factory=list)
+    event_errors: list[str] = dataclasses.field(default_factory=list)
+    stderr_chunks: list[str] = dataclasses.field(default_factory=list)
+    returncode: int | None = None
+    timed_out: bool = False
+    canceled: bool = False
+    elapsed_sec: float = 0.0
+    last_message: str = ""
+    audit_path: str = ""
+    final_markdown: str = ""
+    final_is_err: bool = False
+
+
+_JOBS: dict[str, AstraJob] = {}
+_JOB_ORDER: list[str] = []
+
+
+def send_jsonrpc(payload: dict[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def emit_progress(progress_token: Any, progress: float, total: float | None, message: str) -> None:
+    if progress_token is None:
+        return
+    params: dict[str, Any] = {
+        "progressToken": progress_token,
+        "progress": round(progress, 1),
+        "message": message,
+    }
+    if total is not None:
+        params["total"] = round(total, 1)
+    try:
+        send_jsonrpc({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+    except Exception:
+        pass
 
 
 def get_runtime_settings() -> tuple[tuple[str, ...], str, int]:
@@ -112,12 +198,10 @@ def redact_sensitive(text: str) -> str:
     return text
 
 
-def write_audit_log(tool_name: str, record: dict[str, Any]) -> str:
+def write_audit_log(job_id: str, record: dict[str, Any]) -> str:
     try:
         CALL_LOG_DIR.mkdir(parents=True, exist_ok=True)
-        ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        short_id = uuid.uuid4().hex[:8]
-        out_path = CALL_LOG_DIR / f"{ts}_{tool_name}_{short_id}.json"
+        out_path = CALL_LOG_DIR / f"{job_id}.json"
         out_path.write_text(
             json.dumps(record, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -144,102 +228,27 @@ def apply_smart_proxy_env(env: dict[str, str]) -> None:
         pass
 
 
-def run_codex_command(
-    cmd: list[str],
-    prompt_stdin: str | None,
-    cwd: Path,
-    timeout_sec: int,
-    last_msg_path: Path,
-) -> dict[str, Any]:
-    start = time.monotonic()
-    env = os.environ.copy()
-    local_bin = str(USER_HOME / ".local" / "bin")
-    if local_bin not in env.get("PATH", "").split(":"):
-        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
-    apply_smart_proxy_env(env)
-
-    timed_out = False
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
-    try:
-        stdout_str, stderr_str = proc.communicate(
-            input=prompt_stdin,
-            timeout=timeout_sec,
-        )
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            time.sleep(1.0)
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout_str, stderr_str = proc.communicate()
-
-    elapsed = round(time.monotonic() - start, 2)
-    thread_id: str | None = None
-    event_messages: list[str] = []
-    event_errors: list[str] = []
-
-    for raw_line in (stdout_str or "").splitlines():
-        line = raw_line.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            evt = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        etype = evt.get("type", "")
-        if etype == "thread.started" and evt.get("thread_id"):
-            thread_id = str(evt["thread_id"])
-        elif not thread_id and evt.get("thread_id"):
-            thread_id = str(evt["thread_id"])
-        item = evt.get("item")
-        if isinstance(item, dict):
-            if item.get("type") in ("agent_message", "message") and isinstance(item.get("text"), str):
-                event_messages.append(item["text"])
-        if etype in ("error", "turn.failed"):
-            msg = evt.get("message") or (evt.get("error", {}) if isinstance(evt.get("error"), dict) else evt.get("error"))
-            if msg:
-                event_errors.append(str(msg))
-
-    last_message = ""
-    if last_msg_path.exists():
-        try:
-            last_message = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
-        except Exception:
-            last_message = ""
-    if not last_message and event_messages:
-        last_message = event_messages[-1].strip()
-    if not last_message and stdout_str and not stdout_str.lstrip().startswith("{"):
-        last_message = stdout_str.strip()
-
-    return {
-        "returncode": proc.returncode,
-        "timed_out": timed_out,
-        "elapsed_sec": elapsed,
-        "thread_id": thread_id,
-        "last_message": redact_sensitive(last_message),
-        "event_errors": [redact_sensitive(e) for e in event_errors],
-        "stderr": redact_sensitive((stderr_str or "").strip()[-4000:]),
-    }
-
-
-def clamp_timeout(val: Any) -> int:
+def clamp_timeout(val: Any, effort: str = "ultra") -> int:
+    """Clamp wall-clock timeout while preventing accidental short timeouts on high/ultra reasoning."""
+    allow_short = os.environ.get("ASTRA_ALLOW_SHORT_TIMEOUT") == "1"
+    floor = 30 if allow_short else EFFORT_MIN_TIMEOUT_SEC.get(effort, 900)
+    if val is None:
+        return max(floor, DEFAULT_TIMEOUT_SEC)
     try:
         t = int(val)
     except (TypeError, ValueError):
-        return DEFAULT_TIMEOUT_SEC
-    return max(30, min(MAX_TIMEOUT_SEC, t))
+        return max(floor, DEFAULT_TIMEOUT_SEC)
+    return max(floor, min(MAX_TIMEOUT_SEC, t))
+
+
+def clamp_wait_sec(val: Any, fallback: int) -> int:
+    if val is None:
+        return fallback
+    try:
+        w = int(val)
+    except (TypeError, ValueError):
+        return fallback
+    return max(0, min(MAX_TIMEOUT_SEC, w))
 
 
 def resolve_cwd(raw_cwd: Any) -> tuple[Path | None, str | None]:
@@ -263,13 +272,23 @@ def format_result_markdown(
     audit_path: str,
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
-    is_err = bool(res["timed_out"] or (res["returncode"] not in (0, None) and not res["last_message"]))
-    status = "TIMEOUT" if res["timed_out"] else ("OK" if res["returncode"] == 0 else f"EXIT_{res['returncode']}")
+    is_err = bool(res.get("timed_out") or res.get("canceled") or (res.get("returncode") not in (0, None) and not res.get("last_message")))
+    if res.get("canceled"):
+        status = "CANCELED"
+    elif res.get("timed_out"):
+        status = "TIMEOUT"
+    elif res.get("returncode") == 0:
+        status = "OK"
+    else:
+        status = f"EXIT_{res.get('returncode')}"
+
     header_lines = [
         f"### {title}",
-        f"- **status**: `{status}` (`{res['elapsed_sec']}s`, effort=`{effort}`, sandbox=`{sandbox_mode}`)",
+        f"- **status**: `{status}` (`{res.get('elapsed_sec')}s`, effort=`{effort}`, sandbox=`{sandbox_mode}`)",
         f"- **cwd**: `{cwd}`",
     ]
+    if res.get("job_id"):
+        header_lines.append(f"- **job_id**: `{res['job_id']}`")
     if res.get("thread_id"):
         header_lines.append(f"- **thread_id**: `{res['thread_id']}` (pass to `astra_resume` for multi-turn follow-up)")
     if extra_meta:
@@ -288,7 +307,290 @@ def format_result_markdown(
     return "\n\n".join(sections), is_err
 
 
-def handle_astra_consult(args: dict[str, Any]) -> tuple[str, bool]:
+def format_running_markdown(job: AstraJob) -> str:
+    now_mono = time.monotonic()
+    with job.lock:
+        elapsed = round(now_mono - job.start_mono, 1)
+        idle_sec = round(now_mono - job.last_activity_mono, 1) if job.last_activity_mono else elapsed
+        ev_cnt = job.events_count
+        cmd_cnt = job.commands_count
+        last_ev = job.last_event_type
+        tid = job.thread_id
+        partial_msg = job.event_messages[-1][:600] if job.event_messages else ""
+
+    lines = [
+        f"### {job.title} (IN PROGRESS)",
+        f"- **status**: `RUNNING` (`{elapsed}s` elapsed / `{job.timeout_sec}s` max, effort=`{job.effort}`, sandbox=`{job.sandbox_label}`)",
+        f"- **job_id**: `{job.job_id}`",
+        f"- **cwd**: `{job.cwd}`",
+        f"- **live_telemetry**: `{ev_cnt}` JSONL events (`{cmd_cnt}` workspace commands/reads), last_event=`{last_ev}` (`{idle_sec}s` ago)",
+    ]
+    if tid:
+        lines.append(f"- **thread_id**: `{tid}`")
+    lines.append("---")
+    lines.append(
+        "GPT-6.2-Astra is actively analyzing/executing in the background (NOT stuck). "
+        f"Call `astra_wait({{\"job_id\": \"{job.job_id}\", \"wait_sec\": 600}})` to await completion and retrieve the full response."
+    )
+    if partial_msg:
+        lines.append(f"\n#### Latest Partial Progress\n{redact_sensitive(partial_msg)}")
+    return "\n".join(lines)
+
+
+def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        for _ in range(10):
+            if proc.poll() is not None:
+                return
+            time.sleep(0.1)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def start_codex_job(
+    *,
+    tool_name: str,
+    title: str,
+    cmd: list[str],
+    prompt_stdin: str | None,
+    prompt_audit: str,
+    cwd: Path,
+    model: str,
+    effort: str,
+    sandbox_label: str,
+    timeout_sec: int,
+    tmpdir: Path,
+    last_msg_path: Path,
+    extra_meta: dict[str, Any] | None = None,
+    audit_extra: dict[str, Any] | None = None,
+) -> AstraJob:
+    start_mono = time.monotonic()
+    env = os.environ.copy()
+    local_bin = str(USER_HOME / ".local" / "bin")
+    if local_bin not in env.get("PATH", "").split(":"):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+    apply_smart_proxy_env(env)
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+        start_new_session=True,
+    )
+    if prompt_stdin is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(prompt_stdin)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    short_id = uuid.uuid4().hex[:8]
+    job_id = f"{ts}_{tool_name}_{short_id}"
+    job = AstraJob(
+        job_id=job_id,
+        tool_name=tool_name,
+        title=title,
+        model=model,
+        effort=effort,
+        cwd=cwd,
+        sandbox_label=sandbox_label,
+        prompt=prompt_audit,
+        extra_meta=dict(extra_meta or {}),
+        timeout_sec=timeout_sec,
+        start_mono=start_mono,
+        last_activity_mono=start_mono,
+        tmpdir=tmpdir,
+        last_msg_path=last_msg_path,
+        proc=proc,
+    )
+
+    with _JOBS_LOCK:
+        _JOBS[job_id] = job
+        _JOB_ORDER.append(job_id)
+        # Bound in-memory completed job cache to last 64 runs
+        if len(_JOB_ORDER) > 64:
+            old_id = _JOB_ORDER.pop(0)
+            if old_id in _JOBS and _JOBS[old_id].done_event.is_set():
+                _JOBS.pop(old_id, None)
+
+    raw_stdout_lines: list[str] = []
+
+    def _stdout_reader() -> None:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            raw_stdout_lines.append(raw_line)
+            line = raw_line.strip()
+            now_m = time.monotonic()
+            if not line or not line.startswith("{"):
+                with job.lock:
+                    job.last_activity_mono = now_m
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = str(evt.get("type") or "event")
+            item = evt.get("item")
+            with job.lock:
+                job.events_count += 1
+                job.last_activity_mono = now_m
+                job.last_event_type = etype
+                if etype == "thread.started" and evt.get("thread_id"):
+                    job.thread_id = str(evt["thread_id"])
+                elif not job.thread_id and evt.get("thread_id"):
+                    job.thread_id = str(evt["thread_id"])
+                if isinstance(item, dict):
+                    itype = str(item.get("type") or "")
+                    if itype in ("command_execution", "tool_call", "file_read", "mcp_tool_call"):
+                        job.commands_count += 1
+                    if itype in ("agent_message", "message") and isinstance(item.get("text"), str):
+                        job.event_messages.append(item["text"])
+                if etype in ("error", "turn.failed"):
+                    msg = evt.get("message") or (evt.get("error", {}) if isinstance(evt.get("error"), dict) else evt.get("error"))
+                    if msg:
+                        job.event_errors.append(str(msg))
+
+    def _stderr_reader() -> None:
+        assert proc.stderr is not None
+        for raw_line in proc.stderr:
+            job.stderr_chunks.append(raw_line)
+
+    t_out = threading.Thread(target=_stdout_reader, name=f"{job_id}_out", daemon=True)
+    t_err = threading.Thread(target=_stderr_reader, name=f"{job_id}_err", daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def _reaper() -> None:
+        try:
+            proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            job.timed_out = True
+            _terminate_proc_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+        t_out.join(timeout=3.0)
+        t_err.join(timeout=3.0)
+
+        elapsed = round(time.monotonic() - job.start_mono, 2)
+        last_message = ""
+        if job.last_msg_path.exists():
+            try:
+                last_message = job.last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                last_message = ""
+        if not last_message and job.event_messages:
+            last_message = job.event_messages[-1].strip()
+        full_stdout = "".join(raw_stdout_lines)
+        if not last_message and full_stdout and not full_stdout.lstrip().startswith("{"):
+            last_message = full_stdout.strip()
+
+        stderr_tail = redact_sensitive("".join(job.stderr_chunks).strip()[-4000:])
+        clean_last = redact_sensitive(last_message)
+        clean_errs = [redact_sensitive(e) for e in job.event_errors]
+
+        with job.lock:
+            job.returncode = proc.returncode
+            job.elapsed_sec = elapsed
+            job.last_message = clean_last
+            job.event_errors = clean_errs
+            if not job.thread_id and audit_extra and audit_extra.get("fallback_thread_id"):
+                job.thread_id = str(audit_extra["fallback_thread_id"])
+
+        res_dict = {
+            "job_id": job.job_id,
+            "returncode": job.returncode,
+            "timed_out": job.timed_out,
+            "canceled": job.canceled,
+            "elapsed_sec": job.elapsed_sec,
+            "thread_id": job.thread_id,
+            "events_count": job.events_count,
+            "commands_count": job.commands_count,
+            "last_message": job.last_message,
+            "event_errors": job.event_errors,
+            "stderr": stderr_tail,
+        }
+        audit_record = {
+            "tool": job.tool_name,
+            "model": job.model,
+            "reasoning_effort": job.effort,
+            "cwd": str(job.cwd),
+            "prompt": job.prompt,
+            **(audit_extra or {}),
+            **res_dict,
+        }
+        audit_record.pop("fallback_thread_id", None)
+        audit_path = write_audit_log(job.job_id, audit_record)
+        md, is_err = format_result_markdown(
+            job.title,
+            res_dict,
+            job.cwd,
+            job.sandbox_label,
+            job.effort,
+            audit_path,
+            extra_meta=job.extra_meta,
+        )
+        with job.lock:
+            job.audit_path = audit_path
+            job.final_markdown = md
+            job.final_is_err = is_err
+
+        shutil.rmtree(job.tmpdir, ignore_errors=True)
+        job.done_event.set()
+
+    threading.Thread(target=_reaper, name=f"{job_id}_reap", daemon=True).start()
+    return job
+
+
+def await_job_with_progress(
+    job: AstraJob,
+    wait_sec: int,
+    progress_token: Any = None,
+) -> tuple[str, bool]:
+    if wait_sec <= 0:
+        return format_running_markdown(job), False
+
+    deadline = time.monotonic() + wait_sec
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        step = min(15.0, rem)
+        if job.done_event.wait(timeout=step):
+            with job.lock:
+                return job.final_markdown, job.final_is_err
+        with job.lock:
+            elapsed = time.monotonic() - job.start_mono
+            ev_cnt = job.events_count
+            cmd_cnt = job.commands_count
+            last_ev = job.last_event_type
+        emit_progress(
+            progress_token,
+            elapsed,
+            float(job.timeout_sec),
+            f"[{job.tool_name}/{job.effort}] active {int(elapsed)}s ({ev_cnt} events, {cmd_cnt} reads/cmds, last={last_ev})",
+        )
+
+    if job.done_event.is_set():
+        with job.lock:
+            return job.final_markdown, job.final_is_err
+    return format_running_markdown(job), False
+
+
+def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return "Missing required `prompt`.", True
@@ -299,7 +601,9 @@ def handle_astra_consult(args: dict[str, Any]) -> tuple[str, bool]:
     _, cred_file, _ = get_runtime_settings()
     model = str(args.get("model") or DEFAULT_MODEL).strip()
     effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"))
+    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
+    background = bool(args.get("background", False))
+    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
     output_schema = args.get("output_schema")
 
     safety_preamble = (
@@ -311,51 +615,51 @@ def handle_astra_consult(args: dict[str, Any]) -> tuple[str, bool]:
     full_prompt = safety_preamble + prompt
     codex_bin = find_codex_bin()
 
-    with tempfile.TemporaryDirectory(prefix="astra_consult_") as tmpdir:
-        tmp = Path(tmpdir)
-        last_msg = tmp / "last_message.md"
-        cmd = [
-            codex_bin,
-            "exec",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{effort}"',
-            "-c",
-            'approval_policy="never"',
-            "-s",
-            "read-only",
-            "--skip-git-repo-check",
-            "-C",
-            str(cwd),
-            "--json",
-            "-o",
-            str(last_msg),
-        ]
-        if output_schema:
-            schema_file = tmp / "schema.json"
-            schema_str = json.dumps(output_schema) if isinstance(output_schema, dict) else str(output_schema)
-            schema_file.write_text(schema_str, encoding="utf-8")
-            cmd.extend(["--output-schema", str(schema_file)])
-        cmd.append("-")
+    tmp = Path(tempfile.mkdtemp(prefix="astra_consult_"))
+    last_msg = tmp / "last_message.md"
+    cmd = [
+        codex_bin,
+        "exec",
+        "-m",
+        model,
+        "-c",
+        f'model_reasoning_effort="{effort}"',
+        "-c",
+        'approval_policy="never"',
+        "-s",
+        "read-only",
+        "--skip-git-repo-check",
+        "-C",
+        str(cwd),
+        "--json",
+        "-o",
+        str(last_msg),
+    ]
+    if output_schema:
+        schema_file = tmp / "schema.json"
+        schema_str = json.dumps(output_schema) if isinstance(output_schema, dict) else str(output_schema)
+        schema_file.write_text(schema_str, encoding="utf-8")
+        cmd.extend(["--output-schema", str(schema_file)])
+    cmd.append("-")
 
-        res = run_codex_command(cmd, full_prompt, cwd, timeout_sec, last_msg)
-
-    audit_path = write_audit_log(
-        "astra_consult",
-        {
-            "tool": "astra_consult",
-            "model": model,
-            "reasoning_effort": effort,
-            "cwd": str(cwd),
-            "prompt": prompt,
-            **res,
-        },
+    job = start_codex_job(
+        tool_name="astra_consult",
+        title="Astra Read-Only Consultation",
+        cmd=cmd,
+        prompt_stdin=full_prompt,
+        prompt_audit=prompt,
+        cwd=cwd,
+        model=model,
+        effort=effort,
+        sandbox_label="read-only",
+        timeout_sec=timeout_sec,
+        tmpdir=tmp,
+        last_msg_path=last_msg,
     )
-    return format_result_markdown("Astra Read-Only Consultation", res, cwd, "read-only", effort, audit_path)
+    return await_job_with_progress(job, wait_sec, progress_token)
 
 
-def handle_astra_code(args: dict[str, Any]) -> tuple[str, bool]:
+def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return "Missing required `prompt`.", True
@@ -391,7 +695,9 @@ def handle_astra_code(args: dict[str, Any]) -> tuple[str, bool]:
     _, cred_file, _ = get_runtime_settings()
     model = str(args.get("model") or DEFAULT_MODEL).strip()
     effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"))
+    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
+    background = bool(args.get("background", False))
+    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
 
     safety_preamble = (
         "[Auto-Research Coding Policy]\n"
@@ -403,65 +709,56 @@ def handle_astra_code(args: dict[str, Any]) -> tuple[str, bool]:
     full_prompt = safety_preamble + prompt
     codex_bin = find_codex_bin()
 
-    with tempfile.TemporaryDirectory(prefix="astra_code_") as tmpdir:
-        tmp = Path(tmpdir)
-        last_msg = tmp / "last_message.md"
-        cmd = [
-            codex_bin,
-            "exec",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{effort}"',
-            "-c",
-            'approval_policy="never"',
-            "-c",
-            f"sandbox_workspace_write.network_access={'true' if enable_network else 'false'}",
-            "-s",
-            "workspace-write",
-            "-C",
-            str(cwd),
-            "--json",
-            "-o",
-            str(last_msg),
-        ]
-        if use_worktree:
-            cmd.append("--worktree")
-        elif not is_git:
-            cmd.append("--skip-git-repo-check")
-        for d in add_dirs:
-            cmd.extend(["--add-dir", d])
-        cmd.append("-")
-
-        res = run_codex_command(cmd, full_prompt, cwd, timeout_sec, last_msg)
+    tmp = Path(tempfile.mkdtemp(prefix="astra_code_"))
+    last_msg = tmp / "last_message.md"
+    cmd = [
+        codex_bin,
+        "exec",
+        "-m",
+        model,
+        "-c",
+        f'model_reasoning_effort="{effort}"',
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        f"sandbox_workspace_write.network_access={'true' if enable_network else 'false'}",
+        "-s",
+        "workspace-write",
+        "-C",
+        str(cwd),
+        "--json",
+        "-o",
+        str(last_msg),
+    ]
+    if use_worktree:
+        cmd.append("--worktree")
+    elif not is_git:
+        cmd.append("--skip-git-repo-check")
+    for d in add_dirs:
+        cmd.extend(["--add-dir", d])
+    cmd.append("-")
 
     sandbox_label = "workspace-write+worktree" if use_worktree else "workspace-write"
-    audit_path = write_audit_log(
-        "astra_code",
-        {
-            "tool": "astra_code",
-            "model": model,
-            "reasoning_effort": effort,
-            "cwd": str(cwd),
-            "use_worktree": use_worktree,
-            "enable_network": enable_network,
-            "add_dirs": add_dirs,
-            "prompt": prompt,
-            **res,
-        },
-    )
-    return format_result_markdown(
-        "Astra Code Implementation",
-        res,
-        cwd,
-        sandbox_label,
-        effort,
-        audit_path,
+    job = start_codex_job(
+        tool_name="astra_code",
+        title="Astra Code Implementation",
+        cmd=cmd,
+        prompt_stdin=full_prompt,
+        prompt_audit=prompt,
+        cwd=cwd,
+        model=model,
+        effort=effort,
+        sandbox_label=sandbox_label,
+        timeout_sec=timeout_sec,
+        tmpdir=tmp,
+        last_msg_path=last_msg,
         extra_meta={"use_worktree": use_worktree, "network": enable_network},
+        audit_extra={"use_worktree": use_worktree, "enable_network": enable_network, "add_dirs": add_dirs},
     )
+    return await_job_with_progress(job, wait_sec, progress_token)
 
 
-def handle_astra_resume(args: dict[str, Any]) -> tuple[str, bool]:
+def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
     thread_id = str(args.get("thread_id", "")).strip()
     prompt = str(args.get("prompt", "")).strip()
     if not thread_id or not prompt:
@@ -479,52 +776,51 @@ def handle_astra_resume(args: dict[str, Any]) -> tuple[str, bool]:
 
     model = str(args.get("model") or DEFAULT_MODEL).strip()
     effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"))
+    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
+    background = bool(args.get("background", False))
+    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
     codex_bin = find_codex_bin()
 
-    with tempfile.TemporaryDirectory(prefix="astra_resume_") as tmpdir:
-        tmp = Path(tmpdir)
-        last_msg = tmp / "last_message.md"
-        cmd = [
-            codex_bin,
-            "exec",
-            "resume",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{effort}"',
-            "-c",
-            'approval_policy="never"',
-            "-c",
-            f'sandbox_mode="{sandbox_mode}"',
-            "--skip-git-repo-check",
-            "--json",
-            "-o",
-            str(last_msg),
-            thread_id,
-            "-",
-        ]
-        res = run_codex_command(cmd, prompt, cwd, timeout_sec, last_msg)
-
-    if not res.get("thread_id"):
-        res["thread_id"] = thread_id
-
-    audit_path = write_audit_log(
-        "astra_resume",
-        {
-            "tool": "astra_resume",
-            "model": model,
-            "reasoning_effort": effort,
-            "cwd": str(cwd),
-            "sandbox_mode": sandbox_mode,
-            "prompt": prompt,
-            **res,
-        },
+    tmp = Path(tempfile.mkdtemp(prefix="astra_resume_"))
+    last_msg = tmp / "last_message.md"
+    cmd = [
+        codex_bin,
+        "exec",
+        "resume",
+        "-m",
+        model,
+        "-c",
+        f'model_reasoning_effort="{effort}"',
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        f'sandbox_mode="{sandbox_mode}"',
+        "--skip-git-repo-check",
+        "--json",
+        "-o",
+        str(last_msg),
+        thread_id,
+        "-",
+    ]
+    job = start_codex_job(
+        tool_name="astra_resume",
+        title="Astra Multi-Turn Follow-Up",
+        cmd=cmd,
+        prompt_stdin=prompt,
+        prompt_audit=prompt,
+        cwd=cwd,
+        model=model,
+        effort=effort,
+        sandbox_label=sandbox_mode,
+        timeout_sec=timeout_sec,
+        tmpdir=tmp,
+        last_msg_path=last_msg,
+        audit_extra={"sandbox_mode": sandbox_mode, "fallback_thread_id": thread_id},
     )
-    return format_result_markdown("Astra Multi-Turn Follow-Up", res, cwd, sandbox_mode, effort, audit_path)
+    return await_job_with_progress(job, wait_sec, progress_token)
 
 
-def handle_astra_review(args: dict[str, Any]) -> tuple[str, bool]:
+def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
     cwd, err = resolve_cwd(args.get("cwd"))
     if err or cwd is None:
         return err or "Invalid cwd", True
@@ -534,53 +830,57 @@ def handle_astra_review(args: dict[str, Any]) -> tuple[str, bool]:
     focus_prompt = str(args.get("focus_prompt") or "").strip()
     model = str(args.get("model") or DEFAULT_MODEL).strip()
     effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"))
+    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
+    background = bool(args.get("background", False))
+    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
 
     is_git, _ = check_git_state(cwd)
     codex_bin = find_codex_bin()
 
-    if is_git and not focus_prompt:
-        with tempfile.TemporaryDirectory(prefix="astra_review_") as tmpdir:
-            tmp = Path(tmpdir)
-            last_msg = tmp / "last_message.md"
-            cmd = [
-                codex_bin,
-                "exec",
-                "review",
-                "-m",
-                model,
-                "-c",
-                f'model_reasoning_effort="{effort}"',
-                "-c",
-                'approval_policy="never"',
-                "-c",
-                'sandbox_mode="read-only"',
-                "--json",
-                "-o",
-                str(last_msg),
-            ]
-            if commit_sha:
-                cmd.extend(["--commit", commit_sha])
-            elif base_branch:
-                cmd.extend(["--base", base_branch])
-            else:
-                cmd.append("--uncommitted")
+    if is_git and not focus_prompt and not background:
+        tmp = Path(tempfile.mkdtemp(prefix="astra_review_"))
+        last_msg = tmp / "last_message.md"
+        cmd = [
+            codex_bin,
+            "exec",
+            "review",
+            "-m",
+            model,
+            "-c",
+            f'model_reasoning_effort="{effort}"',
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            'sandbox_mode="read-only"',
+            "--json",
+            "-o",
+            str(last_msg),
+        ]
+        if commit_sha:
+            cmd.extend(["--commit", commit_sha])
+        elif base_branch:
+            cmd.extend(["--base", base_branch])
+        else:
+            cmd.append("--uncommitted")
 
-            res = run_codex_command(cmd, None, cwd, timeout_sec, last_msg)
-            if res["returncode"] == 0 and res.get("last_message"):
-                audit_path = write_audit_log(
-                    "astra_review",
-                    {
-                        "tool": "astra_review",
-                        "mode": "native_exec_review",
-                        "reasoning_effort": effort,
-                        "cwd": str(cwd),
-                        **res,
-                    },
-                )
-                return format_result_markdown(
-                    "Astra Pre-Flight Code Review", res, cwd, "read-only", effort, audit_path
-                )
+        job = start_codex_job(
+            tool_name="astra_review",
+            title="Astra Pre-Flight Code Review",
+            cmd=cmd,
+            prompt_stdin=None,
+            prompt_audit=f"native_exec_review (base={base_branch}, commit={commit_sha})",
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            sandbox_label="read-only",
+            timeout_sec=timeout_sec,
+            tmpdir=tmp,
+            last_msg_path=last_msg,
+            audit_extra={"mode": "native_exec_review"},
+        )
+        out_md, is_err = await_job_with_progress(job, wait_sec, progress_token)
+        if not job.done_event.is_set() or (job.returncode == 0 and job.last_message):
+            return out_md, is_err
 
     scope_desc = (
         f"commit `{commit_sha}` (`git show {commit_sha}`)"
@@ -610,8 +910,79 @@ def handle_astra_review(args: dict[str, Any]) -> tuple[str, bool]:
             "model": model,
             "reasoning_effort": effort,
             "timeout_sec": timeout_sec,
-        }
+            "background": background,
+            "wait_sec": args.get("wait_sec"),
+        },
+        progress_token=progress_token,
     )
+
+
+def _recover_latest_audit_markdown() -> tuple[str, bool]:
+    if not CALL_LOG_DIR.is_dir():
+        return "No active Astra jobs in memory and no historical logs found in `logs/astra_calls`.", True
+    files = sorted(CALL_LOG_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not files:
+        return "No active Astra jobs in memory and no historical logs found in `logs/astra_calls`.", True
+    latest = files[0]
+    try:
+        rec = json.loads(latest.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return f"Failed to read latest audit log `{latest}`: {exc}", True
+    cwd = Path(str(rec.get("cwd") or DEFAULT_CWD))
+    effort = str(rec.get("reasoning_effort") or DEFAULT_EFFORT)
+    sandbox = str(rec.get("sandbox_mode") or ("workspace-write" if rec.get("tool") == "astra_code" else "read-only"))
+    return format_result_markdown(
+        f"Recovered Astra Result ({rec.get('tool', 'astra')})",
+        rec,
+        cwd,
+        sandbox,
+        effort,
+        str(latest),
+    )
+
+
+def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
+    target_id = str(args.get("job_id") or "latest").strip()
+    wait_sec = clamp_wait_sec(args.get("wait_sec"), 600)
+    cancel = bool(args.get("cancel", False))
+
+    job: AstraJob | None = None
+    with _JOBS_LOCK:
+        if target_id == "latest":
+            if _JOB_ORDER:
+                # Prefer most recent still-running job if any, otherwise most recent overall
+                running_ids = [jid for jid in reversed(_JOB_ORDER) if jid in _JOBS and not _JOBS[jid].done_event.is_set()]
+                chosen = running_ids[0] if running_ids else _JOB_ORDER[-1]
+                job = _JOBS.get(chosen)
+        else:
+            job = _JOBS.get(target_id)
+
+    if job is None:
+        if target_id == "latest":
+            return _recover_latest_audit_markdown()
+        disk_log = CALL_LOG_DIR / f"{target_id}.json"
+        if disk_log.is_file():
+            rec = json.loads(disk_log.read_text(encoding="utf-8", errors="replace"))
+            return format_result_markdown(
+                f"Recovered Astra Result ({rec.get('tool', 'astra')})",
+                rec,
+                Path(str(rec.get("cwd") or DEFAULT_CWD)),
+                str(rec.get("sandbox_mode") or "read-only"),
+                str(rec.get("reasoning_effort") or DEFAULT_EFFORT),
+                str(disk_log),
+            )
+        return f"Unknown `job_id`: `{target_id}`. Pass `job_id=\"latest\"` to inspect the latest Astra job/log.", True
+
+    if cancel and not job.done_event.is_set():
+        job.canceled = True
+        _terminate_proc_group(job.proc)
+        job.done_event.wait(timeout=5.0)
+
+    if job.done_event.is_set():
+        with job.lock:
+            return job.final_markdown, job.final_is_err
+
+    return await_job_with_progress(job, wait_sec, progress_token)
 
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -620,7 +991,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "description": (
             "Consult GPT-6.2-Astra (default effort=`ultra` with automatic task delegation, in strict READ-ONLY sandbox) "
             "for research hypothesis critique, root-cause debugging, math/algorithm verification, or architecture advice. "
-            "Never modifies files and returns a `thread_id` for multi-turn follow-up via `astra_resume`."
+            "Supports long-running deep reasoning (up to 60 min) as well as non-blocking `background=true` launch paired with `astra_wait`."
         ),
         "inputSchema": {
             "type": "object",
@@ -636,15 +1007,23 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "reasoning_effort": {
                     "type": "string",
                     "enum": VALID_EFFORTS,
-                    "description": "Reasoning effort for Astra (default: ultra).",
+                    "description": "Reasoning effort for Astra (default: ultra; use high for faster ~1-2 min tactical checks).",
                 },
                 "output_schema": {
                     "type": "object",
                     "description": "Optional JSON Schema object if you want Astra's final message to be strict JSON.",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "If true, launch Astra in background and immediately return a `job_id` to poll via `astra_wait` (default: false).",
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "description": "Optional max seconds to wait in this call before returning a running `job_id` (leave unset to wait until completion).",
+                },
                 "timeout_sec": {
                     "type": "integer",
-                    "description": "Timeout in seconds (30-3600, default: 900).",
+                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
                 },
             },
             "required": ["prompt", "cwd"],
@@ -686,9 +1065,17 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": VALID_EFFORTS,
                     "description": "Reasoning effort for Astra (default: ultra).",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "If true, launch Astra coding in background and return `job_id` for `astra_wait` (default: false).",
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "description": "Optional max seconds to wait in this call before returning a running `job_id`.",
+                },
                 "timeout_sec": {
                     "type": "integer",
-                    "description": "Timeout in seconds (30-3600, default: 900).",
+                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
                 },
             },
             "required": ["prompt", "cwd"],
@@ -724,9 +1111,17 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": VALID_EFFORTS,
                     "description": "Reasoning effort for Astra (default: ultra).",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "If true, launch in background and return `job_id` for `astra_wait` (default: false).",
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "description": "Optional max seconds to wait in this call before returning a running `job_id`.",
+                },
                 "timeout_sec": {
                     "type": "integer",
-                    "description": "Timeout in seconds (30-3600, default: 900).",
+                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
                 },
             },
             "required": ["thread_id", "prompt", "cwd"],
@@ -762,12 +1157,44 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": VALID_EFFORTS,
                     "description": "Reasoning effort for Astra (default: ultra).",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "If true, launch review in background and return `job_id` for `astra_wait` (default: false).",
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "description": "Optional max seconds to wait in this call before returning a running `job_id`.",
+                },
                 "timeout_sec": {
                     "type": "integer",
-                    "description": "Timeout in seconds (30-3600, default: 900).",
+                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
                 },
             },
             "required": ["cwd"],
+        },
+    },
+    {
+        "name": "astra_wait",
+        "description": (
+            "Wait for, inspect live JSONL progress of, or recover the result of an in-flight or recently completed "
+            "Astra job (`job_id` or `\"latest\"`). Never loses completed Astra Ultra work even if an earlier call detached."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Job ID returned by a background/detached Astra call, or `\"latest\"` (default).",
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "description": "Max seconds to wait for completion before returning a live telemetry snapshot (default: 600).",
+                },
+                "cancel": {
+                    "type": "boolean",
+                    "description": "Set true only if you explicitly want to terminate a running Astra job.",
+                },
+            },
         },
     },
 ]
@@ -777,12 +1204,8 @@ TOOL_HANDLERS = {
     "astra_code": handle_astra_code,
     "astra_resume": handle_astra_resume,
     "astra_review": handle_astra_review,
+    "astra_wait": handle_astra_wait,
 }
-
-
-def send_jsonrpc(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
 
 
 def read_jsonrpc_message() -> dict[str, Any] | None:
@@ -804,6 +1227,46 @@ def read_jsonrpc_message() -> dict[str, Any] | None:
                 return None
             return json.loads(body.decode("utf-8"))
         return json.loads(stripped.decode("utf-8"))
+
+
+def _execute_tool_call(req_id: Any, tool_name: str, tool_args: dict[str, Any], progress_token: Any) -> None:
+    cur = threading.current_thread()
+    try:
+        handler = TOOL_HANDLERS.get(tool_name)
+        if not handler:
+            send_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+                }
+            )
+            return
+        text_out, is_err = handler(tool_args, progress_token=progress_token)
+        send_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text_out}],
+                    "isError": is_err,
+                },
+            }
+        )
+    except Exception as exc:
+        send_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Internal error in `{tool_name}`: {exc}"}],
+                    "isError": True,
+                },
+            }
+        )
+    finally:
+        with _ACTIVE_REQ_LOCK:
+            _ACTIVE_REQ_THREADS.discard(cur)
 
 
 def handle_request(msg: dict[str, Any]) -> None:
@@ -849,39 +1312,17 @@ def handle_request(msg: dict[str, Any]) -> None:
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
         tool_args = params.get("arguments") or {}
-        handler = TOOL_HANDLERS.get(tool_name)
-        if not handler:
-            send_jsonrpc(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
-                }
-            )
-            return
-        try:
-            text_out, is_err = handler(tool_args)
-            send_jsonrpc(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": text_out}],
-                        "isError": is_err,
-                    },
-                }
-            )
-        except Exception as exc:
-            send_jsonrpc(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": f"Internal error in `{tool_name}`: {exc}"}],
-                        "isError": True,
-                    },
-                }
-            )
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        progress_token = meta.get("progressToken") if meta else None
+        worker = threading.Thread(
+            target=_execute_tool_call,
+            args=(req_id, tool_name, tool_args, progress_token),
+            name=f"rpc_{tool_name}_{req_id}",
+            daemon=True,
+        )
+        with _ACTIVE_REQ_LOCK:
+            _ACTIVE_REQ_THREADS.add(worker)
+        worker.start()
         return
 
     send_jsonrpc(
@@ -898,13 +1339,24 @@ def main() -> int:
         try:
             msg = read_jsonrpc_message()
             if msg is None:
-                return 0
+                break
             handle_request(msg)
         except KeyboardInterrupt:
-            return 0
+            break
         except Exception as exc:
             sys.stderr.write(f"[{SERVER_NAME}] protocol loop error: {exc}\n")
             sys.stderr.flush()
+
+    # Wait briefly for any synchronous fast RPC handlers before stdin-EOF exit
+    while True:
+        with _ACTIVE_REQ_LOCK:
+            pending = list(_ACTIVE_REQ_THREADS)
+        if not pending:
+            break
+        for t in pending:
+            t.join(timeout=5.0)
+        break
+    return 0
 
 
 if __name__ == "__main__":

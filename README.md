@@ -21,11 +21,12 @@ flowchart LR
 
 ### 核心特性
 1. **异构双旗舰单写者协同（Carbon × Astra `ultra`）**
-   - `codex_astra_mcp.py` 以纯 Python 3.10+ 标准库实现（零第三方 pip 依赖），运行在宿主机 `ls_core` 下，向 Carbon 暴露 4 个原生工具：
-     - `astra_consult`：严格 `read-only` 沙盒下的实验方案审阅、数学推导验算与 NaN/不收敛根因诊断，返回 `thread_id`；
+   - `codex_astra_mcp.py` 以纯 Python 3.10+ 标准库多线程架构实现（零第三方 pip 依赖，默认配置 `timeoutSeconds: 3600` 消除 Antigravity 默认 `3m0s` 超时截断，并内置 `ultra >= 1800s` 防误杀下限与实时 JSONL 进度流），运行在宿主机 `ls_core` 下，向 Carbon 暴露 5 个原生工具：
+     - `astra_consult`：严格 `read-only` 沙盒下的实验方案审阅、数学推导验算与 NaN/不收敛根因诊断，返回 `thread_id`（支持长时同步等待或 `background=true` 异步投递）；
      - `astra_code`：默认启用 `--worktree` 在独立 Git worktree 中编写复杂核心模块与单元测试（自动开启受控网络，避免与主工作树发生双写冲突）；
      - `astra_resume`：基于 `thread_id` 进行多轮连续技术辩论与迭代调优；
-     - `astra_review`：启动耗时多卡或跨节点训练前的独立第三方 Code Review（专查数据泄漏、评估口径错误、广播/DDP 隐患与路径越界）。
+     - `astra_review`：启动耗时多卡或跨节点训练前的独立第三方 Code Review（专查数据泄漏、评估口径错误、广播/DDP 隐患与路径越界）；
+     - `astra_wait`：轮询查看后台 Astra 任务实时 JSONL 进度、等待完成或一键无损取回最近一次（`"latest"`）已完成的深度分析结果。
 2. **两道确定性生命周期护栏（`hooks.json`）**
    - `PreToolUse`（`pre_tool_guard.py`）：硬拦截删除根目录/冻结只读原料盘、拦截终端回显凭据/代理订阅配置、拦截 `codex` 以 `danger-full-access` 裸奔、保护后台自动占卡守护进程红线；常规科研命令显式返回 `allow` 实现无人值守零卡顿。
    - `Stop`（`stop_goal_gate.py`）：读取课题 `RESEARCH_GOAL.json` 中的最小实验轮数（`min_experiments`）与必交产物清单，未达标时自动将 Agent 拉回科学实验闭环（遵守 `continuationActive` 防死循环锁）。

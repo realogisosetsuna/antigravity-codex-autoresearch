@@ -71,6 +71,10 @@ def test_binaries_and_plugin() -> None:
     launcher_txt = LAUNCHER.read_text(encoding="utf-8")
     check("SANDBOXED=0" in launcher_txt and '{"enableTerminalSandbox":false}' in launcher_txt, "agy-research defaults to unsandboxed SSH/GPU/network")
 
+    mcp_cfg = json.loads((PLUGIN_DIR / "mcp_config.json").read_text(encoding="utf-8"))
+    t_sec = mcp_cfg.get("mcpServers", {}).get("auto-research-codex", {}).get("timeoutSeconds", 0)
+    check(int(t_sec) >= 1800, "mcp_config.json sets timeoutSeconds >= 1800 (prevents 3m0s cutoff)", f"timeoutSeconds={t_sec}")
+
     res = subprocess.run(
         [agy, "plugin", "validate", "--strict", str(PLUGIN_DIR)],
         capture_output=True,
@@ -88,6 +92,10 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
     mcp_src = MCP_SCRIPT.read_text(encoding="utf-8")
     check('DEFAULT_EFFORT = os.environ.get("ASTRA_REASONING_EFFORT", "ultra")' in mcp_src, "MCP default reasoning_effort is ultra")
 
+    sys.path.insert(0, str(HUB / "mcp"))
+    import codex_astra_mcp as mcp_mod  # noqa: E402
+    check(mcp_mod.clamp_timeout(120, "ultra") >= 1800, "clamp_timeout protects ultra calls against premature SIGTERM", str(mcp_mod.clamp_timeout(120, "ultra")))
+
     requests = [
         {
             "jsonrpc": "2.0",
@@ -96,7 +104,7 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "self-check", "version": "1.2"},
+                "clientInfo": {"name": "self-check", "version": "1.3"},
             },
         },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -125,17 +133,20 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
     check(proc.returncode == 0, "MCP stdio process clean exit", proc.stderr.strip())
     lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
     check(len(lines) == 3, "MCP responses count (notification produces no reply)", f"got {len(lines)}")
-    tools = lines[1]["result"]["tools"]
+    by_id = {m["id"]: m for m in lines if "id" in m}
+    tools = by_id[2]["result"]["tools"]
     tool_names = [t["name"] for t in tools]
     check(
-        tool_names == ["astra_consult", "astra_code", "astra_resume", "astra_review"],
-        "MCP tools/list exposes all 4 Astra tools",
+        tool_names == ["astra_consult", "astra_code", "astra_resume", "astra_review", "astra_wait"],
+        "MCP tools/list exposes all 5 Astra tools (including astra_wait)",
         ",".join(tool_names),
     )
     for t in tools:
+        if t["name"] == "astra_wait":
+            continue
         eff_enum = t["inputSchema"]["properties"]["reasoning_effort"]["enum"]
         check("ultra" in eff_enum, f"{t['name']} supports reasoning_effort=ultra")
-    check(lines[2]["result"]["isError"] is True, "MCP blocks writes to configured frozen_readonly_paths")
+    check(by_id[3]["result"]["isError"] is True, "MCP blocks writes to configured frozen_readonly_paths")
 
 
 def test_cluster_and_proxy_clis(mock_cfg_env: dict[str, str], mock_raw_dir: str) -> None:

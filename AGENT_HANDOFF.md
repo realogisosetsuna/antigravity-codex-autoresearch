@@ -25,7 +25,7 @@ bash ./install.sh
 1. 将当前节点的真实绝对路径渲染进 `plugins/auto-research/mcp_config.json` 与 `plugins/auto-research/hooks.json`；
 2. 创建软链接 `~/.local/bin/agy-research`、`~/.codex/astra-ro.config.toml`、`~/.codex/astra-code.config.toml`（若包内含离线 `vendor/mihomo` 二进制且本机尚未安装，还会自动安装至 `~/.local/bin/mihomo`）；
 3. 注册 `~/.agents/plugins.json` 并执行 `agy plugin validate --strict`、`agy plugin install`、`agy plugin enable auto-research`；
-4. 运行 `python3 scripts/self_check.py`，验证 Stdio MCP 协议（`astra_consult` / `astra_code` / `astra_resume` / `astra_review`，默认 `ultra` 推理强度）、`PreToolUse` 安全护栏、`Stop` 目标门禁及课题建库脚本全部就绪。
+4. 运行 `python3 scripts/self_check.py`，验证 Stdio MCP 协议（`astra_consult` / `astra_code` / `astra_resume` / `astra_review` / `astra_wait`，默认 `ultra` 推理强度 + `timeoutSeconds: 3600` 长时防超时保护）、`PreToolUse` 安全护栏、`Stop` 目标门禁及课题建库脚本全部就绪。
 
 > **注意**：请检查 `~/.local/bin` 是否已在用户的 `~/.bashrc`（或 `~/.zshrc`）的 `PATH` 中；若不在，请追加 `export PATH="$HOME/.local/bin:$PATH"`。新安装的插件与 MCP Server 在**下一次新启动的 `agy` / `agy-research` 会话**中自动挂载生效。
 
