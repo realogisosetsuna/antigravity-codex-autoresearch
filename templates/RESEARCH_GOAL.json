@@ -1,12 +1,21 @@
 {
+  "schema_version": "2.0",
   "project": "{{PROJECT_NAME}}",
   "objective": "{{OBJECTIVE}}",
   "conversation_id": "",
   "active": false,
   "completed": false,
   "min_experiments": 3,
+  "min_full_good_experiments": 0,
   "required_files": [
     "RESEARCH_PLAN.md",
     "EXPERIMENTS.tsv"
-  ]
+  ],
+  "quality_gates": {
+    "require_eval_lock_verify": false,
+    "require_ablation_attribution": false,
+    "require_peer_review": false,
+    "min_review_score": 7.5,
+    "require_integrity_audit": false
+  }
 }

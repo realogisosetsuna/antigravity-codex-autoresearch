@@ -2,14 +2,15 @@
 
 When working inside an Auto Research project (any repository containing `RESEARCH_PLAN.md` or `RESEARCH_GOAL.json`, or tasks under the Auto Research hub):
 
-1. **Closed-Loop Scientific Execution**:
-   - Follow `Hypothesis -> Minimal Implementation -> Reproducible Evaluation -> Ledger Recording` on every iteration.
-   - Record every completed baseline or ablation trial into `EXPERIMENTS.tsv` (using `scripts/log_experiment.py` in the Auto Research hub) with exact Git commit SHA, node/GPU used, key hyperparameters, primary metric(s), and keep/discard conclusion. Never fabricate or extrapolate metrics.
+1. **Closed-Loop Scientific Execution (ScientistTwo-Enhanced v2.0)**:
+   - Follow the two-fidelity funnel: `Limitation Diagnosis -> Subset Screening (Good / Engineer<=2 / Bad) -> Full-Set Multi-Benchmark Validation -> Single-Factor Attribution Ablation -> CoE Integrity Audit`.
+   - Never alter locked evaluation harnesses or test split manifests (`EVAL_PROTOCOL.lock.json`) to inflate metrics.
+   - Record every trial into `EXPERIMENTS.tsv` via `scripts/log_experiment.py` (with `--tier subset|full|ablation|rebuttal`, exact Git SHA, primary + guardrail metrics, and decision). Prune zero-gain complexity after ablation and report negative ablations faithfully in `CANONICAL_STORYLINE.md`.
    - Monitor long local or remote GPU jobs asynchronously via `schedule` + `scripts/cluster_ctl.py check-job` rather than `sleep` loops.
 
 2. **Single-Writer Dual-Agent Collaboration (Gemini 4 Carbon + GPT-6.2-Astra `ultra`)**:
    - You (Gemini 4 Carbon) own the primary working tree, experiment ledger, and cross-node GPU scheduling.
-   - Use the `auto-research-codex` MCP tools (`astra_consult`, `astra_code`, `astra_resume`, `astra_review`, `astra_wait`) — configured to **GPT-6.2-Astra (`ultra` reasoning effort)** with a 60-minute MCP timeout (`timeoutSeconds: 3600`). Leave `timeout_sec` unset on normal calls (never pass short values like `120`–`600` on `ultra`), use `background: true` + `astra_wait` when running local prep in parallel with deep `ultra` analysis, and call `astra_wait(job_id="latest")` to recover results if a call ever detaches.
+   - Use the `astra` (`auto-research_astra`) MCP tools (`astra_consult`, `astra_code`, `astra_resume`, `astra_review`, `astra_wait`) — configured to **GPT-6.2-Astra (`ultra` reasoning effort)** with a 60-minute MCP timeout (`timeoutSeconds: 3600`). Leave `timeout_sec` unset on normal calls (never pass short values like `120`–`600` on `ultra`), use `background: true` + `astra_wait` when running local prep in parallel with deep `ultra` analysis, and call `astra_wait(job_id="latest")` to recover results if a call ever detaches.
    - Default to read-only consultation (`astra_consult` / `astra_review`); when delegating code authoring (`astra_code`), keep `use_worktree: true` so Astra edits an isolated Git worktree, then verify and merge cleanly.
    - Escalate to Astra (`ultra`) at high-leverage points: (a) 0-to-1 core algorithm/module authoring, (b) >=2 consecutive stalled iterations or unresolved bugs, (c) mandatory `astra_review` before launching multi-GPU or cross-node training runs, or (d) mathematical/statistical verification.
 

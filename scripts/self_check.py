@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
@@ -72,7 +73,8 @@ def test_binaries_and_plugin() -> None:
     check("SANDBOXED=0" in launcher_txt and '{"enableTerminalSandbox":false}' in launcher_txt, "agy-research defaults to unsandboxed SSH/GPU/network")
 
     mcp_cfg = json.loads((PLUGIN_DIR / "mcp_config.json").read_text(encoding="utf-8"))
-    t_sec = mcp_cfg.get("mcpServers", {}).get("auto-research-codex", {}).get("timeoutSeconds", 0)
+    srv_map = mcp_cfg.get("mcpServers", {})
+    t_sec = (srv_map.get("astra") or srv_map.get("auto-research-codex") or {}).get("timeoutSeconds", 0)
     check(int(t_sec) >= 1800, "mcp_config.json sets timeoutSeconds >= 1800 (prevents 3m0s cutoff)", f"timeoutSeconds={t_sec}")
 
     res = subprocess.run(
@@ -315,8 +317,136 @@ def test_hooks_and_project_lifecycle(mock_cfg_env: dict[str, str], mock_raw_dir:
         check(s_done.get("decision") == "stop", "Stop hook allows stop once completed=true")
 
 
+def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str]) -> None:
+    lock_py = HUB / "scripts" / "lock_eval_protocol.py"
+    hyp_py = HUB / "scripts" / "hypothesis_ctl.py"
+    audit_py = HUB / "scripts" / "integrity_audit.py"
+    mig_py = HUB / "scripts" / "migrate_project_v2.py"
+
+    for wf in ("dual_hypothesis_tournament.py", "evolutionary_discovery_wave.py", "ablation_attribution_critic.py", "peer_review_rebuttal_loop.py"):
+        wf_path = HUB / "workflows" / wf
+        compile(wf_path.read_text(encoding="utf-8"), str(wf_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        check(wf_path.is_file(), f"Workflow top-level async AST verified: {wf}")
+
+    with tempfile.TemporaryDirectory(prefix="ar_v2_") as tmp:
+        # --- Part A: Full v2 ScientistTwo lifecycle (Eval Lock + Hypothesis Tree + CoE Integrity Audit + Quality Gate) ---
+        p_v2 = Path(tmp) / "v2_proj"
+        subprocess.run(["bash", str(INIT_SH), str(p_v2), "Test v2 pipeline"], check=True, capture_output=True, text=True)
+        check((p_v2 / "HYPOTHESIS_TREE.json").is_file() and (p_v2 / "CANONICAL_STORYLINE.md").is_file(), "init_experiment.sh creates v2 HYPOTHESIS_TREE & CANONICAL_STORYLINE")
+
+        # 1. Eval protocol lock & PreToolUse I2 block
+        eval_script = p_v2 / "scripts" / "eval_harness.py"
+        eval_script.write_text("print('score=0.95')\n", encoding="utf-8")
+        r_lk = subprocess.run(
+            [PYTHON_BIN, str(lock_py), "lock", "--project-dir", str(p_v2), "--files", "scripts/eval_harness.py"],
+            capture_output=True,
+            text=True,
+        )
+        check(r_lk.returncode == 0, "lock_eval_protocol.py locks evaluation script")
+
+        g_edit = run_json_hook(
+            PRE_HOOK,
+            {"toolCall": {"name": "edit_file", "args": {"Path": str(eval_script)}}, "cwd": str(p_v2)},
+            mock_cfg_env,
+        )
+        check(g_edit.get("decision") == "deny", "PreToolUse blocks editing locked evaluation script (CoE I2)")
+
+        g_rm = run_json_hook(
+            PRE_HOOK,
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "rm scripts/eval_harness.py"}}, "cwd": str(p_v2)},
+            mock_cfg_env,
+        )
+        check(g_rm.get("decision") == "deny", "PreToolUse blocks shell mutation of locked evaluation script (CoE I2)")
+
+        # 2. Dual-pool hypothesis tree & max_engineer_rounds=2 auto-prune
+        subprocess.run([PYTHON_BIN, str(hyp_py), "add-seed", "--project-dir", str(p_v2), "--id", "seed_low", "--title", "Low", "--hypothesis", "H low", "--novelty", "6.0"], check=True, capture_output=True)
+        subprocess.run([PYTHON_BIN, str(hyp_py), "add-seed", "--project-dir", str(p_v2), "--id", "seed_top", "--title", "Top", "--hypothesis", "H top", "--novelty", "9.4"], check=True, capture_output=True)
+        subprocess.run([PYTHON_BIN, str(hyp_py), "add-evolved", "--project-dir", str(p_v2), "--id", "evol_01", "--round", "1", "--title", "Ev1", "--hypothesis", "H ev", "--rationale", "Fix variance"], check=True, capture_output=True)
+        nw = json.loads(subprocess.check_output([PYTHON_BIN, str(hyp_py), "next-wave", "--project-dir", str(p_v2)], text=True))
+        picked_ids = [c["id"] for c in nw["candidates"]]
+        check(picked_ids == ["evol_01", "seed_top"], "hypothesis_ctl.py schedules balanced 1-evolved + top-novelty-seed wave", ",".join(picked_ids))
+
+        for _ in range(3):
+            subprocess.run(
+                [PYTHON_BIN, str(hyp_py), "verdict", "--project-dir", str(p_v2), "--id", "seed_low", "--verdict", "engineer", "--feedback", "tune lr"],
+                check=True,
+                capture_output=True,
+            )
+        tree_after = json.loads((p_v2 / "HYPOTHESIS_TREE.json").read_text(encoding="utf-8"))
+        low_item = next(x for x in tree_after["seed_pool"] if x["id"] == "seed_low")
+        check(low_item["status"] == "bad", "hypothesis_ctl.py auto-prunes candidate exceeding max_engineer_rounds=2")
+
+        # 3. 4-Pillar CoE Integrity Audit & Quality-Gated Stop Hook
+        subprocess.run([PYTHON_BIN, str(LOG_PY), "--project-dir", str(p_v2), "--exp-id", "exp00_base", "--tier", "baseline_full", "--hypothesis", "Base", "--metric", "f1=0.80", "--decision", "baseline"], check=True, capture_output=True)
+        subprocess.run([PYTHON_BIN, str(LOG_PY), "--project-dir", str(p_v2), "--exp-id", "exp01_win", "--tier", "full", "--hypothesis", "Win", "--metric", "f1=0.88", "--decision", "good"], check=True, capture_output=True)
+
+        goal_p2 = p_v2 / "RESEARCH_GOAL.json"
+        g2 = json.loads(goal_p2.read_text(encoding="utf-8"))
+        g2["active"] = True
+        g2["completed"] = True  # Premature completion attempt while CoE audit hasn't passed!
+        g2["min_experiments"] = 1
+        g2["quality_gates"]["require_integrity_audit"] = True
+        goal_p2.write_text(json.dumps(g2, indent=2), encoding="utf-8")
+
+        s_premature = run_json_hook(STOP_HOOK, {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "cwd": str(p_v2)})
+        check(s_premature.get("decision") == "continue", "Stop hook blocks premature completed=true when CoE integrity audit is missing")
+
+        # Test undefined citation catch (I3)
+        (p_v2 / "paper" / "main.tex").write_text(r"\documentclass{article}\begin{document}See \cite{missing2026ref}.\end{document}", encoding="utf-8")
+        (p_v2 / "paper" / "refs.bib").write_text("@article{real2025ref, title={Test}, author={Doe}, year={2025}}\n", encoding="utf-8")
+        r_aud_fail = subprocess.run([PYTHON_BIN, str(audit_py), "--project-dir", str(p_v2)], capture_output=True, text=True)
+        check(
+            r_aud_fail.returncode == 2 and "Undefined BibTeX" in r_aud_fail.stdout,
+            "integrity_audit.py catches undefined BibTeX citation keys (CoE I3)",
+            r_aud_fail.stderr.strip(),
+        )
+
+        # Fix citation & add valid method-code alignment (I4)
+        (p_v2 / "paper" / "main.tex").write_text(r"\documentclass{article}\begin{document}See \cite{real2025ref}.\end{document}", encoding="utf-8")
+        (p_v2 / "src" / "model.py").write_text("def forward(x):\n    return x * 2\n", encoding="utf-8")
+        (p_v2 / "runs").mkdir(exist_ok=True)
+        (p_v2 / "runs" / "method_code_alignment.json").write_text(
+            json.dumps({"aligned": True, "discrepancies": [], "mappings": [{"claim": "Eq 1", "file": "src/model.py", "start_line": 1, "end_line": 2}]}),
+            encoding="utf-8",
+        )
+        r_aud_ok = subprocess.run([PYTHON_BIN, str(audit_py), "--project-dir", str(p_v2), "--require-eval-lock", "--require-alignment-file"], capture_output=True, text=True)
+        check(r_aud_ok.returncode == 0, "integrity_audit.py passes all 4 CoE pillars once citations, eval-lock, and code alignment match")
+
+        s_verified = run_json_hook(STOP_HOOK, {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "cwd": str(p_v2)})
+        check(s_verified.get("decision") == "stop", "Stop hook allows completion once 4-pillar CoE Integrity Audit passes")
+
+        # --- Part B: Zero-Disruption Live v1 Project Backward Compatibility & Migration ---
+        p_v1 = Path(tmp) / "live_v1_proj"
+        p_v1.mkdir(parents=True)
+        v1_hdr = "timestamp\texp_id\tgit_sha\tactor\thypothesis\tconfig_summary\tprimary_metric\tguardrail_metrics\tdecision\tnotes\n"
+        v1_row = "2026-12-01T10:00:00\texp01_base\tabc1234\tcarbon\tBaseline probe\tcfg\twer=4.2%\tsim=0.72\tbaseline\tInitial\n"
+        (p_v1 / "EXPERIMENTS.tsv").write_text(v1_hdr + v1_row, encoding="utf-8")
+        subprocess.run(
+            [PYTHON_BIN, str(LOG_PY), "--project-dir", str(p_v1), "--exp-id", "exp02_loo_ablation", "--tier", "ablation", "--hypothesis", "LOO test", "--metric", "wer=3.8%", "--decision", "keep"],
+            check=True,
+            capture_output=True,
+        )
+        v1_lines = (p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").strip().splitlines()
+        check(all(len(ln.split("\t")) == 10 for ln in v1_lines), "log_experiment.py preserves exact 10-column schema on live v1 EXPERIMENTS.tsv")
+
+        r_mig_live = subprocess.run([PYTHON_BIN, str(mig_py), "--project-dir", str(p_v1)], capture_output=True, text=True)
+        check(
+            r_mig_live.returncode == 0
+            and (p_v1 / "CANONICAL_STORYLINE.md").is_file()
+            and len((p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").splitlines()[0].split("\t")) == 10,
+            "migrate_project_v2.py creates v2 convergence scaffolds without mutating live 10-col EXPERIMENTS.tsv",
+        )
+
+        r_mig_upg = subprocess.run([PYTHON_BIN, str(mig_py), "--project-dir", str(p_v1), "--upgrade-tsv"], capture_output=True, text=True)
+        upg_lines = (p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").strip().splitlines()
+        check(
+            r_mig_upg.returncode == 0 and (p_v1 / "EXPERIMENTS.v1.bak.tsv").is_file() and all(len(ln.split("\t")) == 13 for ln in upg_lines),
+            "migrate_project_v2.py --upgrade-tsv losslessly upgrades 10-col TSV to 13-col v2 with backup",
+        )
+
+
 def main() -> int:
-    print("=== Auto Research Infrastructure Self-Check (v1.2 Portable) ===")
+    print("=== Auto Research Infrastructure Self-Check (v2.0 ScientistTwo-Enhanced) ===")
     with tempfile.TemporaryDirectory(prefix="ar_cfg_") as tmp:
         mock_raw = Path(tmp) / "mock_frozen_raw"
         mock_raw.mkdir(parents=True, exist_ok=True)
@@ -337,6 +467,7 @@ def main() -> int:
         test_mcp_protocol_and_ultra_default(mock_env, mock_raw_str)
         test_cluster_and_proxy_clis(mock_env, mock_raw_str)
         test_hooks_and_project_lifecycle(mock_env, mock_raw_str)
+        test_v2_scientist_two_and_live_v1_migration(mock_env)
     print("=== ALL CHECKS PASSED ===")
     return 0
 

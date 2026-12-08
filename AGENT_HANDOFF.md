@@ -1,7 +1,7 @@
 # Agent Handoff & Offline Bootstrap Guide (`auto_research`)
 
 > **面向新节点上的 Antigravity 会话（Agent）**：
-> 本离线包包含完整的 **Antigravity (Gemini 4 Carbon) × OpenAI Codex (GPT-6.2-Astra `ultra`) Auto Research 自治科研系统**，**完全不依赖 `gh` CLI 或 GitHub 网络访问**，在任意 Linux 单机或多节点集群上解压即可原位部署启用。
+> 本离线包包含完整的 **Antigravity (Gemini 4 Carbon) × OpenAI Codex (GPT-6.2-Astra `ultra`) Auto Research v2.0 自治科研系统**（融合 ScientistTwo 双保真双池探索漏斗、奥卡姆剃刀归因消融、跨家族实验型审稿 Rebuttal 闭环与四维 CoE 完整性审计），**完全不依赖 `gh` CLI 或 GitHub 网络访问**，在任意 Linux 单机或多节点集群上解压即可原位部署启用。
 
 ---
 
@@ -25,7 +25,7 @@ bash ./install.sh
 1. 将当前节点的真实绝对路径渲染进 `plugins/auto-research/mcp_config.json` 与 `plugins/auto-research/hooks.json`；
 2. 创建软链接 `~/.local/bin/agy-research`、`~/.codex/astra-ro.config.toml`、`~/.codex/astra-code.config.toml`（若包内含离线 `vendor/mihomo` 二进制且本机尚未安装，还会自动安装至 `~/.local/bin/mihomo`）；
 3. 注册 `~/.agents/plugins.json` 并执行 `agy plugin validate --strict`、`agy plugin install`、`agy plugin enable auto-research`；
-4. 运行 `python3 scripts/self_check.py`，验证 Stdio MCP 协议（`astra_consult` / `astra_code` / `astra_resume` / `astra_review` / `astra_wait`，默认 `ultra` 推理强度 + `timeoutSeconds: 3600` 长时防超时保护）、`PreToolUse` 安全护栏、`Stop` 目标门禁及课题建库脚本全部就绪。
+4. 运行 `python3 scripts/self_check.py`，验证 Stdio MCP 协议（`astra_consult` / `astra_code` / `astra_resume` / `astra_review` / `astra_wait`，默认 `ultra` 推理强度 + `timeoutSeconds: 3600` 长时防超时保护）、`EVAL_PROTOCOL.lock.json` 评测锁、`HYPOTHESIS_TREE.json` 有界三态探索器、四维 CoE `integrity_audit.py`、`PreToolUse` 安全护栏、`Stop` 质量门禁及 v1 在跑项目无损迁移套件全部就绪。
 
 > **注意**：请检查 `~/.local/bin` 是否已在用户的 `~/.bashrc`（或 `~/.zshrc`）的 `PATH` 中；若不在，请追加 `export PATH="$HOME/.local/bin:$PATH"`。新安装的插件与 MCP Server 在**下一次新启动的 `agy` / `agy-research` 会话**中自动挂载生效。
 

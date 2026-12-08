@@ -1,1 +1,1 @@
-timestamp	exp_id	git_sha	actor	hypothesis	config_summary	primary_metric	guardrail_metrics	decision	notes
+timestamp	exp_id	tier	parent_id	round_idx	git_sha	actor	hypothesis	config_summary	primary_metric	guardrail_metrics	decision	notes

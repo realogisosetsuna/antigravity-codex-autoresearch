@@ -17,8 +17,12 @@ chmod +x "${HUB_ROOT}/install.sh" \
          "${HUB_ROOT}/proxy/setup_local_mihomo.py" \
          "${HUB_ROOT}/scripts/ar_config.py" \
          "${HUB_ROOT}/scripts/cluster_ctl.py" \
+         "${HUB_ROOT}/scripts/hypothesis_ctl.py" \
          "${HUB_ROOT}/scripts/init_experiment.sh" \
+         "${HUB_ROOT}/scripts/integrity_audit.py" \
+         "${HUB_ROOT}/scripts/lock_eval_protocol.py" \
          "${HUB_ROOT}/scripts/log_experiment.py" \
+         "${HUB_ROOT}/scripts/migrate_project_v2.py" \
          "${HUB_ROOT}/scripts/sync_plugin.sh" \
          "${HUB_ROOT}/scripts/self_check.py"
 

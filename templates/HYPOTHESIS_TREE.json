@@ -1,0 +1,12 @@
+{
+  "schema_version": "2.0",
+  "project": "{{PROJECT_NAME}}",
+  "current_round": 0,
+  "max_evolution_rounds": 4,
+  "max_engineer_rounds": 2,
+  "target_full_winners": 3,
+  "selected_best_id": null,
+  "limitations": [],
+  "seed_pool": [],
+  "evolved_pool": []
+}

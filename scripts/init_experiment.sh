@@ -52,7 +52,7 @@ else
   TARGET_DIR="${PROJECTS_ROOT}/${PROJ_NAME}"
 fi
 
-mkdir -p "${TARGET_DIR}"/{src,configs,tests,scripts,docs,.agents}
+mkdir -p "${TARGET_DIR}"/{src,configs,tests,scripts,docs,paper,.agents}
 CREATED_AT="$(date -Iseconds)"
 
 render_template() {
@@ -75,6 +75,8 @@ render_template "${TEMPLATES_DIR}/RESEARCH_PLAN.md" "${TARGET_DIR}/RESEARCH_PLAN
 render_template "${TEMPLATES_DIR}/RESEARCH_GOAL.json" "${TARGET_DIR}/RESEARCH_GOAL.json"
 render_template "${TEMPLATES_DIR}/EXPERIMENTS.tsv" "${TARGET_DIR}/EXPERIMENTS.tsv"
 render_template "${TEMPLATES_DIR}/BLOCKERS.md" "${TARGET_DIR}/BLOCKERS.md"
+render_template "${TEMPLATES_DIR}/HYPOTHESIS_TREE.json" "${TARGET_DIR}/HYPOTHESIS_TREE.json"
+render_template "${TEMPLATES_DIR}/CANONICAL_STORYLINE.md" "${TARGET_DIR}/CANONICAL_STORYLINE.md"
 
 cat > "${TARGET_DIR}/.agents/plugins.json" <<EOF
 {
@@ -132,8 +134,8 @@ if ! git -C "${TARGET_DIR}" config user.email >/dev/null 2>&1; then
 fi
 
 if ! git -C "${TARGET_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
-  git -C "${TARGET_DIR}" add RESEARCH_PLAN.md RESEARCH_GOAL.json EXPERIMENTS.tsv BLOCKERS.md .gitignore .agents/plugins.json
-  git -C "${TARGET_DIR}" commit -m "chore: initialize Auto Research repository (${PROJ_NAME})" >/dev/null
+  git -C "${TARGET_DIR}" add RESEARCH_PLAN.md RESEARCH_GOAL.json EXPERIMENTS.tsv BLOCKERS.md HYPOTHESIS_TREE.json CANONICAL_STORYLINE.md .gitignore .agents/plugins.json
+  git -C "${TARGET_DIR}" commit -m "chore: initialize Auto Research v2.0 repository (${PROJ_NAME})" >/dev/null
 fi
 
 echo "Initialized Auto Research project at: ${TARGET_DIR}"

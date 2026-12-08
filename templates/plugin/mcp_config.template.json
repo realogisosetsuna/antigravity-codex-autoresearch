@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "auto-research-codex": {
+    "astra": {
       "command": "{{PYTHON_BIN}}",
       "args": [
         "-u",

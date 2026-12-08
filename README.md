@@ -1,6 +1,6 @@
-# Antigravity × Codex Auto Research Hub
+# Antigravity × Codex Auto Research Hub (`v2.0` — ScientistTwo-Enhanced)
 
-一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖本地 **Stdio MCP** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.2-Astra `ultra`)** 担任核心算法实现、独立审稿与疑难卡点破局专家。
+一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.2-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
 
 ---
 
@@ -8,14 +8,15 @@
 
 ```mermaid
 flowchart LR
-    U["用户调研 / 计划 Markdown"] --> L["agy-research (tmux + 24/7 Mihomo)"]
+    U["用户调研 / 计划 Markdown"] --> L["agy-research (tmux + 24/7 Sticky-JP Mihomo)"]
     L --> C["Gemini 4 Carbon (Antigravity 主控)"]
-    C <-->|"Stdio MCP (JSON-RPC 2.0)"| M["codex_astra_mcp.py"]
+    C <-->|"多线程 Stdio MCP (60m 超时 + astra_wait)"| M["codex_astra_mcp.py"]
     M -->|"read-only / --worktree"| A["GPT-6.2-Astra (ultra)"]
-    C -->|"PreToolUse 安全闸门"| G["pre_tool_guard.py"]
-    C -->|"Stop 防早停门禁"| S["stop_goal_gate.py"]
-    C -->|"零回显跨节点调度"| K["cluster_ctl.py (node1..nodeN / NAS / GPU)"]
-    C <--> B["共享实验记忆总线 (RESEARCH_PLAN / GOAL / EXPERIMENTS.tsv / BLOCKERS)"]
+    C -->|"评测防篡改锁 + 安全闸门"| G["pre_tool_guard.py + EVAL_PROTOCOL.lock.json"]
+    C -->|"双池进化 -> 归因消融 -> 实验型 Rebuttal"| W["Workflows (Evolution / Ablation Critic / Peer Review)"]
+    C -->|"四维 CoE 终审门禁"| S["stop_goal_gate.py + integrity_audit.py"]
+    C -->|"零回显跨节点调度"| K["cluster_ctl.py (node1..nodeN / NAS / Priority Broker)"]
+    C <--> B["共享科研记忆总线 (PLAN / GOAL / HYPOTHESIS_TREE / EXPERIMENTS.tsv / CANONICAL_STORYLINE)"]
     A <--> B
 ```
 
@@ -33,7 +34,12 @@ flowchart LR
 3. **跨节点零回显 GPU 与存储控制器（`scripts/cluster_ctl.py`）**
    - 单机开箱即用（自动探测本机 GPU 与磁盘），配置 `config/cluster.local.json` 后支持多节点并发巡检（`status`）、智能选卡（`recommend-gpus`）、识别备用占卡服务（`RESERVED_BY_US` vs `EXCLUDED_IN_USE`）、后台脱离终端拉起训练（`launch-bg`，自动注入 `CUDA_DEVICE_ORDER=PCI_BUS_ID`）、状态与日志巡检（`check-job`）以及 `rsync` 传数（`sync`）。
 4. **24/7 脱离客户端休眠的常驻守护（`tmux` + `proxy/setup_local_mihomo.py`）**
-   - 一键部署用户级 `systemd` 常驻 `mihomo`（Clash Meta）代理服务（默认 `127.0.0.1:27890`，0ms 无 GeoIP 依赖启动，默认纯单区锁定低倍率**日本 `1x` 专线出口**，采用 `300ms` 迟滞容差 + `30min` 低频检测并关闭全节点后台轮询，实现跨国零探测且仅在当前节点故障或延迟严重恶化时平滑切换，同时注入内网 `NO_PROXY`），彻底摆脱笔记本 SSH `-R` 反向代理休眠断流与出口频繁跳变问题。
+   - 一键部署用户级 `systemd` 常驻 `mihomo`（Clash Meta）代理服务（默认 `127.0.0.1:27890`，自动同步订阅源专属 `nameserver-policy` 自定义 DNS，纯单区锁定低倍率**日本 `1x` 专线出口**，采用 `300ms` 迟滞容差 + `30min` 低频检测并关闭全节点后台轮询，同时注入内网 `NO_PROXY`），彻底摆脱笔记本 SSH `-R` 反向代理休眠断流与出口频繁跳变问题。
+5. **ScientistTwo 增强型科学探索、归因消融与顶会论文闭环（`v2.0` 新增）**
+   - **双保真双池探索引擎（`scripts/hypothesis_ctl.py` + `workflows/evolutionary_discovery_wave.py`）**：先诊断基线本质缺陷并按联网新颖度构建种子队列 $\mathcal{H}_0$，每轮配对 `1 个成败轨迹演化解 + 1 个高新颖度新种子` 在快筛子集（`subset`）上做有界三态验证（`Good` 晋升全量、`Engineer` 最多 2 轮调优、超限自动剪枝 `Bad`）。
+   - **强制归因消融与奥卡姆剃刀瘦身（`workflows/ablation_attribution_critic.py` + `CANONICAL_STORYLINE.md`）**：由 Astra `ultra` 对全量胜出方案执行单变量消融审判，砍除零增益冗余补丁，并将阴性消融与反直觉权衡沉淀为一等科学洞见。
+   - **跨家族实验型审稿-Rebuttal 与四维 CoE 完整性审计（`paper-orchestra` Skill + `workflows/peer_review_rebuttal_loop.py` + `scripts/integrity_audit.py`）**：双盲交叉审稿（Astra `ultra` + 独立 Carbon 评审员），以真实补充实验回应审稿质疑（上限 2 轮防过拟合），完结前强制校验 **I1 分数溯源复现、I2 `EVAL_PROTOCOL.lock.json` 评测锁、I3 联网 BibTeX/arXiv 零幻觉引用、I4 公式-代码逐行对齐**。
+   - **在跑 v1 项目零中断无损适配（`scripts/migrate_project_v2.py`）**：原生兼容 10 列 v1 `EXPERIMENTS.tsv` 与旧版 `RESEARCH_GOAL.json`，支持一键为收尾期课题生成 `HYPOTHESIS_TREE.json` 与 `CANONICAL_STORYLINE.md` 收敛骨架而不干扰正在运行的 `tmux` 会话。
 
 ---
 

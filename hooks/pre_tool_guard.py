@@ -85,6 +85,38 @@ def norm_path(p: str, cwd: str) -> str:
         return str(expanded)
 
 
+def find_active_eval_lock(start_path: str) -> tuple[Path | None, set[str]]:
+    """Discover active EVAL_PROTOCOL.lock.json walking up from `start_path` (v2 CoE I2 guard).
+
+    Returns (lock_file_path, set_of_resolved_locked_file_paths). Pure opt-in: projects without
+    `EVAL_PROTOCOL.lock.json` (such as live v1 sessions) experience zero behavior change.
+    """
+    if not start_path:
+        return None, set()
+    p = Path(start_path).resolve(strict=False)
+    cur = p if p.is_dir() else p.parent
+    for _ in range(12):
+        cand = cur / "EVAL_PROTOCOL.lock.json"
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if not data.get("active", True):
+                    return None, set()
+                locked: set[str] = set()
+                for rel_or_abs in (data.get("locked_files") or {}).keys():
+                    lp = Path(rel_or_abs)
+                    if not lp.is_absolute():
+                        lp = cur / lp
+                    locked.add(str(lp.resolve(strict=False)))
+                return cand.resolve(strict=False), locked
+            except Exception:
+                return None, set()
+        if cur == USER_HOME or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None, set()
+
+
 def check_file_mutation(target_path: str, ctx: dict[str, Any]) -> dict[str, Any]:
     for frozen in ctx["frozen"]:
         f_res = str(Path(frozen).resolve(strict=False))
@@ -92,6 +124,22 @@ def check_file_mutation(target_path: str, ctx: dict[str, Any]) -> dict[str, Any]
             return {
                 "decision": "deny",
                 "reason": f"Blocked by Auto-Research Guard: `{target_path}` is inside frozen raw data archive `{frozen}`.",
+            }
+
+    lock_file, locked_set = find_active_eval_lock(target_path)
+    if lock_file is not None:
+        if target_path == str(lock_file):
+            return {
+                "decision": "force_ask",
+                "reason": f"Modifying active evaluation protocol lock `{lock_file}` requires explicit human approval.",
+            }
+        if target_path in locked_set:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Blocked by CoE Specification Guard (I2): `{target_path}` is a locked evaluation script/manifest "
+                    f"in `{lock_file}`. Do not alter evaluation harnesses or test splits to improve scores."
+                ),
             }
 
     cred_res = str(Path(ctx["cred_file"]).resolve(strict=False))
@@ -230,6 +278,27 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
             "decision": "force_ask",
             "reason": "Destructive Git operation (`push --force` / `reset --hard` / `clean -f`) requires human confirmation.",
         }
+
+    # 9. Enforce active EVAL_PROTOCOL.lock.json against shell overwrites/deletions (v2 CoE I2 guard)
+    lock_file, locked_set = find_active_eval_lock(cwd)
+    if lock_file is not None and locked_set:
+        proj_root = lock_file.parent
+        for lp_str in locked_set:
+            lp = Path(lp_str)
+            candidates = {lp_str, lp.name}
+            try:
+                candidates.add(str(lp.relative_to(proj_root)))
+            except ValueError:
+                pass
+            if any(c and c in s for c in candidates):
+                if re.search(r"\b(rm|mv|cp|truncate|sed\s+-i|perl\s+-i)\b", s) or re.search(r"(>|>>)\s*[^\s]*" + re.escape(lp.name), s):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Blocked by CoE Specification Guard (I2): Shell mutation of locked evaluation file "
+                            f"`{lp_str}` (locked by `{lock_file}`) is prohibited."
+                        ),
+                    }
 
     return ALLOW_DECISION
 

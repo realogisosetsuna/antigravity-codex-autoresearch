@@ -1,56 +1,61 @@
 ---
 name: auto-research
 description: >-
-  End-to-end runbook for initializing and running long-horizon autonomous research projects
-  (Auto Research) with Gemini 4 Carbon, GPT-6.2-Astra (ultra), cross-node SSH GPU scheduling,
-  NAS/local-disk data routing, and Stop-hook goal gating. Activate when starting, planning,
-  resuming, or executing autonomous experiments or ingesting user research survey/plan Markdown documents.
+  End-to-end runbook for initializing, migrating, and running long-horizon autonomous research projects
+  (Auto Research v2.0, ScientistTwo-enhanced) with Gemini 4 Carbon, GPT-6.2-Astra (ultra), two-fidelity
+  dual-pool discovery, Occam's-razor attribution ablations, simulated peer-review rebuttal loops, 4-pillar
+  CoE integrity audits, and cross-node GPU scheduling. Activate when starting, resuming, migrating, or converging experiments.
 ---
 
-# Auto Research Runbook (Gemini 4 Carbon × Astra Ultra)
+# Auto Research v2.0 Runbook (Carbon × Astra Ultra, ScientistTwo-Enhanced)
 
 Locate the Auto Research hub via `$AUTO_RESEARCH_HOME` (or `~/auto_research`, or two levels above this plugin directory).
-For multi-node GPU scheduling, standby GPU reserve SOP, shared NAS vs node-local `/mnt/data*`, and `rsync` transfer details, **always read** [cluster_gpu_storage.md](./references/cluster_gpu_storage.md).
+- For multi-node GPU scheduling, standby GPU reserve SOP, and storage routing, read [cluster_gpu_storage.md](./references/cluster_gpu_storage.md).
+- For manuscript compilation, cross-family peer review, rebuttal-by-experiment, and CoE audits, activate the **`paper-orchestra`** skill.
 
-## 1. Bootstrapping from User Survey / Research Plan Markdown Files
+## 1. Bootstrapping a New Project (or Migrating an In-Flight v1 Project)
 
-When the user hands you one or more existing survey, literature review, or research plan `.md` files in a new session:
-1. **Initialize a dedicated Git-backed project** (choose a clear slug `<exp_name>` and a local data disk with ample free space verified via `cluster_ctl.py status`):
-   ```bash
-   "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/init_experiment.sh" \
-     <exp_name> "<one-line objective>" --data-disk /mnt/data1/$USER
-   ```
-2. **Preserve source documents**: Copy the user's input Markdown files into `<project_dir>/docs/` and commit them so the project repository is self-contained.
-3. **Synthesize operational contracts**:
-   - Distill the user's Markdown documents into `<project_dir>/RESEARCH_PLAN.md` (concrete dataset paths, baseline script, falsifiable hypothesis tree `H0..Hk`, primary + guardrail metrics, and node/GPU budget).
-   - Populate `<project_dir>/RESEARCH_GOAL.json` (set `"conversation_id"` to your current Conversation ID so the `Stop` hook binds cleanly to this session even if `agy` was launched from a parent folder).
-4. **Joint Pre-Flight Critique with Astra Ultra**:
-   - Call `astra_consult` (`cwd="<project_dir>"`) pointing Astra at `docs/*.md` and `RESEARCH_PLAN.md` to audit split leakage risks, baseline validity, and hypothesis priority before starting long GPU runs.
-
-## 2. Discover & Claim Cluster GPUs Safely (`cluster_ctl.py`)
-
+### A. Brand-New Project
 ```bash
-python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/cluster_ctl.py" status
-python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/cluster_ctl.py" recommend-gpus --count 1 --min-free-gb 50
+"${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/init_experiment.sh" \
+  <exp_name> "<one-line objective>" --data-disk /mnt/data1/$USER
 ```
+1. Archive user survey/plan Markdown files into `<project_dir>/docs/`, distill `<project_dir>/RESEARCH_PLAN.md`, and bind `"conversation_id"` in `RESEARCH_GOAL.json`.
+2. **Reproduce baseline & lock evaluation harness (CoE I2)**:
+   Once the canonical evaluation script(s) and split manifests are verified, hash-lock them so no iteration can ever reward-hack the evaluator:
+   ```bash
+   python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/lock_eval_protocol.py" lock \
+     --project-dir <project_dir> --files scripts/eval.py configs/test_splits.json \
+     --subset-cmd "..." --full-cmd "..."
+   ```
 
-- **If using standby GPUs (`RESERVED_BY_US`)**: Atomically claim first with the `claim_cmd` printed by `cluster_ctl.py` (`control.sh release --gpus <ID>`), keep `<ID>` exempted across all rounds, and return with `control.sh watch --gpus <ID>` only after all experiments complete. Never touch another task's `excluded_gpus`.
-- Always bind `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<ID>` (`cluster_ctl.py exec/launch-bg --gpus <ID>` handles this automatically).
+### B. Seamless Live Migration of an In-Flight / Finishing v1 Project
+For an already-running v1 project (with 10-column `EXPERIMENTS.tsv`), **never clobber active files mid-run**:
+```bash
+# 1. Read-only inspection of historical tiers (baseline / subset / full / ablation)
+python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/migrate_project_v2.py" \
+  --project-dir <project_dir> --dry-run
 
-## 3. Autonomous Execution & Goal Gating
+# 2. Non-destructive convergence scaffold (keeps 10-col EXPERIMENTS.tsv & active RESEARCH_GOAL.json intact,
+#    creates HYPOTHESIS_TREE.json + CANONICAL_STORYLINE.md pre-populated from historical trials)
+python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/migrate_project_v2.py" \
+  --project-dir <project_dir>
+```
+(`log_experiment.py` and `stop_goal_gate.py` natively support BOTH 10-column v1 and 13-column v2 schemas.)
 
-1. Smoke-test baseline & evaluation pipeline on a tiny slice first.
-2. Set `"active": true`, `"completed": false`, `"min_experiments": <N>`, `"conversation_id": "<your-conversation-id>"` in `RESEARCH_GOAL.json`.
-3. On each iteration:
-   - Delegate complex 0-to-1 modules to `astra_code` (`ultra`, isolated worktree); run `astra_review` (`ultra`) before multi-GPU or cross-node runs.
-   - Launch long jobs via `cluster_ctl.py launch-bg` and monitor via `schedule` + `cluster_ctl.py check-job` (recording active `node`, `pid`, `gpus`, and `log` path into `runs/active_job.json` for crash-resilient recovery).
-   - Log every completed run into `EXPERIMENTS.tsv` via `scripts/log_experiment.py`.
-4. Set `"completed": true` in `RESEARCH_GOAL.json` (and return any borrowed standby GPUs via `control.sh watch --gpus <ID>`) once all acceptance criteria are genuinely verified.
+## 2. Two-Fidelity Dual-Pool Discovery Loop (`Subset -> Engineer(<=2) -> Full-Set`)
 
-## 4. Resuming After SSH Disconnect / Session Restart
+1. **Limitation-First Seed Pool + Balanced Waves (`HYPOTHESIS_TREE.json`)**:
+   - Use `scripts/hypothesis_ctl.py` (or `run_workflow` on `workflows/evolutionary_discovery_wave.py`) to extract root mathematical/structural baseline limitations with `astra_consult` (`ultra`) + `search_web` novelty scoring.
+   - Each wave tests **1 trace-evolved hypothesis (Exploitation, informed by both `good` and `bad` runs) + 1 fresh top-novelty seed (Exploration)** on a fast representative **Subset** (`--tier subset`) first.
+2. **Bounded Tri-State Subset Critic (`good` / `engineer` / `bad`)**:
+   - `good`: consistently beats reproduced subset baseline -> promote to `--tier full` across all multi-dataset benchmarks!
+   - `engineer`: promising mechanism needing scale/LR/numerical tuning -> bounded to **at most 2 engineering rounds** (`hypothesis_ctl.py verdict` auto-prunes on round 3).
+   - `bad`: fundamentally inferior -> prune immediately and log failure lesson.
 
-When asked to resume an ongoing Auto Research project:
-1. Read `RESEARCH_PLAN.md`, `RESEARCH_GOAL.json`, `EXPERIMENTS.tsv` (`log_experiment.py --show`), `BLOCKERS.md`, and `git log -n 5`.
-2. Check if any detached GPU job is still alive via `runs/active_job.json` + `cluster_ctl.py check-job` (never re-launch a duplicate job on top of an already-running PID).
-3. Check `${AUTO_RESEARCH_HOME:-$HOME/auto_research}/logs/astra_calls/` if you need the latest Astra `thread_id` for `astra_resume`.
-4. Continue seamlessly from the next unfinished hypothesis/step.
+## 3. Mandatory Attribution Ablation, Paper Orchestra & 4-Pillar CoE Gate
+
+Before finalizing any SOTA claim or manuscript:
+1. **Attribution & Occam's-Razor Pruning**: Run `workflows/ablation_attribution_critic.py` (`--tier ablation` single-factor Leave-One-Out runs). Strip `REDUNDANT_PRUNE` / `HARMFUL_PRUNE` patches, reject pure-confounder gains, and record negative ablations in `CANONICAL_STORYLINE.md`.
+2. **Simulated Cross-Family Peer Review & Rebuttal-by-Experiment**: Run `workflows/peer_review_rebuttal_loop.py` (`<= 2` rounds). Answer empirical critiques with real supplementary GPU runs (`--tier rebuttal`), never text-only excuses.
+3. **4-Pillar CoE Integrity Audit**: Run `python3 scripts/integrity_audit.py --project-dir <project_dir> --online` (`I1` score provenance, `I2` eval lock, `I3` zero-hallucination BibTeX/arXiv citations, `I4` line-by-line method–code alignment) before setting `"completed": true` in `RESEARCH_GOAL.json`.

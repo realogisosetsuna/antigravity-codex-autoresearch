@@ -2,14 +2,14 @@
 name: astra-collab
 description: >-
   Protocol for pairing Gemini 4 Carbon (Antigravity) with GPT-6.2-Astra (`ultra` reasoning effort
-  by default) via the `auto-research-codex` MCP server (`astra_consult`, `astra_code`,
+  by default) via the `astra` MCP server (`astra_consult`, `astra_code`,
   `astra_resume`, `astra_review`, `astra_wait`). Activate whenever you need Astra Ultra to author
   complex experiment code, audit changes before GPU runs, debate hypotheses, or break research blockers.
 ---
 
 # Carbon × Astra Ultra Collaboration Guide
 
-All tools in the `auto-research-codex` MCP server invoke **GPT-6.2-Astra** with **`reasoning_effort="ultra"`** (*Maximum reasoning with automatic task delegation*) by default, backed by a **60-minute (`timeoutSeconds: 3600`)** MCP timeout window and a multi-threaded streaming job runner.
+All tools in the `astra` (`auto-research_astra`) MCP server invoke **GPT-6.2-Astra** with **`reasoning_effort="ultra"`** (*Maximum reasoning with automatic task delegation*) by default, backed by a **60-minute (`timeoutSeconds: 3600`)** MCP timeout window and a multi-threaded streaming job runner.
 
 ## 1. Escalation Policy & Effort Right-Sizing
 
