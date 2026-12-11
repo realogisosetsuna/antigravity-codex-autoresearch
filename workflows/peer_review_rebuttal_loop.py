@@ -10,12 +10,29 @@
 #   Args={"project_dir": "<auto_research_dir>/projects/<topic>", "manuscript": "paper/main.tex", "round_idx": 1}
 
 import json
+import os
+import sys
 from pathlib import Path
 
-project_dir = str(Path(args.get("project_dir", WORKSPACES[0] if WORKSPACES else ".")).resolve())
+# The Antigravity workflow interpreter can omit __file__.
+if os.environ.get("AUTO_RESEARCH_HOME"):
+    hub_root = Path(os.environ["AUTO_RESEARCH_HOME"])
+elif "__file__" in globals():
+    hub_root = Path(__file__).resolve().parents[1]
+else:
+    hub_root = Path(args["project_dir"]).resolve().parents[1]
+sys.path.insert(0, str(hub_root / "scripts"))
+from ar_config import project_path
+
+project_dir = project_path(args.get("project_dir") or (WORKSPACES[0] if WORKSPACES else "."), write=True)
 manuscript = str(args.get("manuscript", "paper/main.tex"))
 round_idx = int(args.get("round_idx", 1))
 accept_threshold = float(args.get("accept_threshold", 7.5))
+
+if round_idx not in (1, 2):
+    raise ValueError("Simulated review is limited to rounds 1 and 2")
+project_path(project_dir / manuscript)
+out_path = project_path(project_dir / "runs" / "peer_review_report.json", write=True)
 
 REVIEW_SCHEMA = {
     "type": "object",
@@ -110,13 +127,18 @@ meta = await agent(
     f"3. If fundamental novelty/attribution fails even after ablations, emit `meta_decision = 'Refine_Core_Method'`.\n"
     f"4. Otherwise emit `meta_decision = 'Run_Rebuttal_Experiments'` and design 1-3 concrete, executable supplementary GPU "
     f"experiments (`rebuttal_experiments`)—NEVER rely on text-only excuses for empirical gaps.\n"
-    f"5. Write `{project_dir}/runs/peer_review_report.json` containing `{{\"reviews\": ..., **meta}}`.",
+    f"5. Return the structured meta-review. The workflow saves the report.",
     schema=META_SCHEMA,
     role="Area Chair Meta-Reviewer",
 )
 
-out_path = Path(project_dir) / "runs" / "peer_review_report.json"
 out_path.parent.mkdir(parents=True, exist_ok=True)
+scores = [float(r["score_1_to_10"]) for r in reviews]
+if len(scores) != 2 or any(not 1 <= score <= 10 for score in scores):
+    raise ValueError("Expected two reviewer scores in [1, 10]")
+meta.update(round=round_idx, manuscript=manuscript, accept_threshold=accept_threshold, avg_score=sum(scores) / 2)
+if meta["meta_decision"] == "Accept" and meta["avg_score"] < accept_threshold:
+    meta["meta_decision"] = "Run_Rebuttal_Experiments"
 full_payload = {**meta, "reviews": reviews}
 out_path.write_text(json.dumps(full_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 log(f"Meta-Review Decision: {meta['meta_decision']} (avg_score={meta['avg_score']})")

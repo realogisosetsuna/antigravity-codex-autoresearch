@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""Antigravity Stop hook gatekeeper for autonomous Auto Research runs (v1 + v2 CoE Quality Gates).
+"""Antigravity Stop hook for v1 goals and opt-in ScientistTwo quality gates.
 
-Backward Compatibility Guarantee:
-- Existing v1 `RESEARCH_GOAL.json` projects (without `quality_gates` or `min_full_good_experiments`)
-  behave 100% identically to v1: once `completed: true` is set, the hook allows stopping cleanly.
-- When optional v2 ScientistTwo quality gates ARE enabled in `RESEARCH_GOAL.json` (`quality_gates`),
-  the hook verifies that evaluation locks, attribution ablations, peer-review scores, and 4-pillar
-  CoE integrity audits genuinely pass on disk—even if the agent attempted to set `completed: true` early!
+For active v2 projects, check the configured evidence even after the agent
+sets completed=true. Keep v1 completion and explicit termination semantics.
 """
 
 from __future__ import annotations
@@ -20,10 +16,10 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
+from ar_config import get_runtime_profile, project_path  # noqa: E402
 from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import infer_tier_from_v1_row, parse_ledger  # noqa: E402
 
-USER_HOME = Path.home().resolve()
 PROJECTS_DIR = HUB_ROOT / "projects"
 LOG_FILE = HUB_ROOT / "logs" / "hooks.log"
 
@@ -38,9 +34,10 @@ def log_event(decision: str, reason: str) -> None:
         pass
 
 
-def find_goal_file(cwd: Path, workspace_paths: list[str], conversation_id: str) -> Path | None:
+def find_goal_file(cwd: Path, workspace_paths: list[str], conversation_id: str, ws_root: Path) -> Path | None:
     stop_roots = {Path(p).resolve(strict=False) for p in workspace_paths if p}
-    stop_roots.add(USER_HOME)
+    stop_roots.add(ws_root)
+    stop_roots.add(HUB_ROOT)
 
     cur = cwd.resolve(strict=False)
     for _ in range(12):
@@ -51,7 +48,7 @@ def find_goal_file(cwd: Path, workspace_paths: list[str], conversation_id: str) 
             break
         cur = cur.parent
 
-    if cur in (USER_HOME, HUB_ROOT) and PROJECTS_DIR.is_dir():
+    if cur in stop_roots and PROJECTS_DIR.is_dir():
         conv_matches: list[Path] = []
         unclaimed_active: list[Path] = []
         for gp in sorted(PROJECTS_DIR.glob("*/RESEARCH_GOAL.json")):
@@ -80,7 +77,7 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
 
     min_full_good = int(cfg.get("min_full_good_experiments") or 0)
     if min_full_good > 0:
-        hdr, rows = parse_ledger(proj_dir / "EXPERIMENTS.tsv")
+        _, rows = parse_ledger(proj_dir / "EXPERIMENTS.tsv")
         full_good = [
             r for r in rows
             if (r.get("tier") or infer_tier_from_v1_row(r)) == "full" and r.get("decision") in ("keep", "good")
@@ -89,16 +86,26 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
             unmet.append(f"logged {len(full_good)}/{min_full_good} required full-benchmark `keep/good` winners")
 
     if gates.get("require_eval_lock_verify", False):
-        lp = proj_dir / LOCK_FILENAME
+        lp = project_path(proj_dir / LOCK_FILENAME)
         if not lp.is_file():
             unmet.append(f"`{LOCK_FILENAME}` is required (`require_eval_lock_verify=true`) but missing")
         else:
-            ok, issues = verify_lock_data(proj_dir, json.loads(lp.read_text(encoding="utf-8")))
-            if not ok:
-                unmet.append(f"evaluation protocol lock failed verification ({issues[0]})")
+            lock = json.loads(lp.read_text(encoding="utf-8"))
+            files = lock.get("locked_files")
+            prof = get_runtime_profile()
+            if lock.get("active", True) is not True or not isinstance(files, dict) or not files:
+                unmet.append(f"`{LOCK_FILENAME}` must be active and contain file hashes")
+            elif prof.isolated_mode and any(
+                not (proj_dir / key).resolve().is_relative_to(prof.workspace_root) for key in files
+            ):
+                unmet.append("evaluation lock references a file outside the isolated workspace")
+            else:
+                ok, issues = verify_lock_data(proj_dir, lock)
+                if not ok:
+                    unmet.append(f"evaluation protocol lock failed verification ({issues[0]})")
 
     if gates.get("require_ablation_attribution", False):
-        ab_rep = proj_dir / "runs" / "ablation_attribution_report.json"
+        ab_rep = project_path(proj_dir / "runs" / "ablation_attribution_report.json")
         if not ab_rep.is_file():
             unmet.append("missing `runs/ablation_attribution_report.json` (run `workflows/ablation_attribution_critic.py`)")
         else:
@@ -107,7 +114,7 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
                 unmet.append(f"ablation attribution verdict is `{ab_data.get('verdict')}` (must be `clean` after pruning redundant modules)")
 
     if gates.get("require_peer_review", False):
-        pr_rep = proj_dir / "runs" / "peer_review_report.json"
+        pr_rep = project_path(proj_dir / "runs" / "peer_review_report.json")
         min_score = float(gates.get("min_review_score") or 7.5)
         if not pr_rep.is_file():
             unmet.append("missing `runs/peer_review_report.json` (run `workflows/peer_review_rebuttal_loop.py`)")
@@ -115,34 +122,36 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
             pr_data = json.loads(pr_rep.read_text(encoding="utf-8"))
             avg_s = float(pr_data.get("avg_score") or 0.0)
             m_dec = str(pr_data.get("meta_decision") or "")
-            if avg_s < min_score or m_dec != "Accept":
+            if not min_score <= avg_s <= 10 or m_dec != "Accept":
                 unmet.append(
                     f"simulated peer-review has avg_score={avg_s:.2f} (need >={min_score}) and meta_decision=`{m_dec}` "
                     "(run supplementary rebuttal experiments before finalizing)"
                 )
 
     if gates.get("require_integrity_audit", False):
-        ia_rep = proj_dir / "runs" / "integrity_audit_report.json"
+        ia_rep = project_path(proj_dir / "runs" / "integrity_audit_report.json")
         if not ia_rep.is_file():
             unmet.append("missing `runs/integrity_audit_report.json` (run `scripts/integrity_audit.py --online`)")
         else:
             ia_data = json.loads(ia_rep.read_text(encoding="utf-8"))
-            if not ia_data.get("passed", False):
+            if ia_data.get("passed") is not True:
                 unmet.append("4-pillar CoE Integrity Audit (`runs/integrity_audit_report.json`) has `passed=false`")
 
     return unmet
 
 
-def evaluate_goal(goal_path: Path) -> str | None:
-    cfg = json.loads(goal_path.read_text(encoding="utf-8"))
+def evaluate_goal(goal_path: Path, cfg: dict[str, Any] | None = None) -> str | None:
+    if cfg is None:
+        cfg = json.loads(project_path(goal_path).read_text(encoding="utf-8"))
     if not cfg.get("active", False):
         return None
 
     proj_dir = goal_path.parent
     v2_unmet = check_v2_quality_gates(proj_dir, cfg)
 
-    # If `completed: true` is set AND all enabled v2 quality gates (if any) are satisfied, allow stop!
-    if cfg.get("completed", False) and not v2_unmet:
+    # Completion remains sufficient for legacy projects with no quality gates.
+    completed = cfg.get("completed") is True
+    if completed and not v2_unmet and not str(cfg.get("schema_version", "")).startswith("2."):
         return None
 
     unmet: list[str] = []
@@ -154,11 +163,13 @@ def evaluate_goal(goal_path: Path) -> str | None:
             unmet.append(f"`EXPERIMENTS.tsv` logged {done_exps}/{min_exps} required experiments")
 
     for rel in cfg.get("required_files") or []:
-        fp = proj_dir / str(rel)
+        fp = project_path(proj_dir / str(rel))
         if not fp.exists() or (fp.is_file() and fp.stat().st_size == 0):
             unmet.append(f"required deliverable `{rel}` is missing or empty")
 
     unmet.extend(v2_unmet)
+    if completed and not unmet:
+        return None
     objective = str(cfg.get("objective") or "See RESEARCH_PLAN.md").strip()
 
     if unmet:
@@ -192,15 +203,25 @@ def main() -> int:
             sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
             return 0
 
-        cwd = Path(str(payload.get("cwd") or USER_HOME))
+        prof = get_runtime_profile()
+        cwd = Path(str(payload.get("cwd") or prof.workspace_root))
+        if prof.isolated_mode and not cwd.resolve().is_relative_to(prof.workspace_root):
+            print(json.dumps({"decision": "stop"}))
+            return 0
         ws_paths = [str(p) for p in (payload.get("workspacePaths") or [])]
         conv_id = str(payload.get("conversationId") or "").strip()
-        goal_file = find_goal_file(cwd, ws_paths, conv_id)
+        goal_file = find_goal_file(cwd, ws_paths, conv_id, prof.workspace_root)
         if goal_file is None:
             sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
             return 0
 
-        reason = evaluate_goal(goal_file)
+        # A partial report (e.g. concurrent write) must never count as a successful audit.
+        try:
+            goal = json.loads(project_path(goal_file).read_text(encoding="utf-8"))
+            bound = str(goal.get("conversation_id") or "").strip()
+            reason = None if bound and conv_id and bound != conv_id else evaluate_goal(goal_file, goal)
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError, OverflowError) as exc:
+            reason = f"[Auto-Research Goal Gate] Cannot verify `{goal_file}` ({exc}). Check the goal and its evidence."
         if reason:
             log_event("continue", reason)
             sys.stdout.write(json.dumps({"decision": "continue", "reason": reason}, ensure_ascii=False) + "\n")

@@ -10,11 +10,24 @@
 #   Args={"project_dir": "<auto_research_dir>/projects/<topic>", "round_idx": 1}
 
 import json
+import os
+import sys
+from datetime import datetime
 from pathlib import Path
 
-project_dir = str(Path(args.get("project_dir", WORKSPACES[0] if WORKSPACES else ".")).resolve())
+# The Antigravity workflow interpreter can omit __file__.
+if os.environ.get("AUTO_RESEARCH_HOME"):
+    hub_root = Path(os.environ["AUTO_RESEARCH_HOME"])
+elif "__file__" in globals():
+    hub_root = Path(__file__).resolve().parents[1]
+else:
+    hub_root = Path(args["project_dir"]).resolve().parents[1]
+sys.path.insert(0, str(hub_root / "scripts"))
+from ar_config import project_path
+from hypothesis_ctl import find_item, load_tree, save_tree, select_wave
+
+project_dir = project_path(args.get("project_dir") or (WORKSPACES[0] if WORKSPACES else "."), write=True)
 round_idx = int(args.get("round_idx", 1))
-hub_root = str(Path(__file__).resolve().parents[1]) if "__file__" in globals() else str(Path(project_dir).parents[1])
 
 SEED_BATCH_SCHEMA = {
     "type": "object",
@@ -82,10 +95,22 @@ SUBSET_PLAN_SCHEMA = {
     "required": ["candidate_id", "pool", "target_files", "minimal_implementation_spec", "subset_eval_cmd", "tri_state_rubric"],
 }
 
-tree_file = Path(project_dir) / "HYPOTHESIS_TREE.json"
-tree_data = json.loads(tree_file.read_text(encoding="utf-8")) if tree_file.is_file() else {"seed_pool": [], "evolved_pool": []}
+tree_data = load_tree(project_dir)
+initial_wave = select_wave(tree_data)
+if not 1 <= round_idx <= int(tree_data.get("max_evolution_rounds", 4)):
+    raise ValueError("Evolution round outside the configured discovery budget")
 
-if not tree_data.get("seed_pool"):
+
+def register_candidate(candidate, pool):
+    if find_item(tree_data, candidate["id"]):
+        raise ValueError(f"Duplicate hypothesis: {candidate['id']}")
+    tree_data[pool + "_pool"].append({
+        **candidate, "pool": pool, "status": "queued", "stage": "subset",
+        "engineer_rounds": 0, "history": [], "created_at": datetime.now().isoformat(timespec="seconds"),
+    })
+
+
+if not initial_wave["stop_exploration"] and not tree_data.get("seed_pool"):
     phase("Limitation Extraction & Novelty-Ranked Seed Pool (H_0)")
     seeded = await agent(
         f"Inspect `{project_dir}` (`RESEARCH_PLAN.md`, `EXPERIMENTS.tsv`, `BLOCKERS.md`, and baseline code).\n"
@@ -93,26 +118,35 @@ if not tree_data.get("seed_pool"):
         f"of the current SOTA baseline (avoid superficial hyperparameter tweaks).\n"
         f"2. Use `search_web` to verify literature novelty against recent ICLR/ICML/NeurIPS papers and propose 4 distinct "
         f"algorithmic seed ideas (`seed_01`..`seed_04`) ranked by `novelty_score` (1-10).\n"
-        f"3. Persist them into `{project_dir}/HYPOTHESIS_TREE.json` via `{hub_root}/scripts/hypothesis_ctl.py`.",
+        f"3. Return the structured limitations and seeds. The workflow alone updates the hypothesis tree.",
         schema=SEED_BATCH_SCHEMA,
         role="Limitation & Novelty Architect",
     )
+    tree_data["limitations"].extend(seeded["limitations"])
+    for seed in seeded["seeds"]:
+        register_candidate(seed, "seed")
+    save_tree(project_dir, tree_data)
     log(f"Initialized {len(seeded['seeds'])} novelty-ranked seed ideas.")
 
-phase(f"Round {round_idx}: Trace-Driven Idea Evolution (Exploitation + Exploration)")
-evolved = await agent(
-    f"Inspect ALL historical trials in `{project_dir}/EXPERIMENTS.tsv` (both `keep/good` successes AND `discard/bad` failures) "
-    f"plus `{project_dir}/HYPOTHESIS_TREE.json`.\n"
-    f"Consult `astra_consult` (`cwd='{project_dir}'`) to synthesize 1 high-leverage EVOLVED hypothesis for round {round_idx} "
-    f"that resolves empirical failure modes observed in prior traces without stacking redundant complexity, and register it "
-    f"via `hypothesis_ctl.py add-evolved --project-dir '{project_dir}' --round {round_idx} ...`.",
-    schema=EVOLVED_SCHEMA,
-    role=f"Round {round_idx} Trace Evolver",
-)
+if not initial_wave["stop_exploration"] and not any(
+    c["status"] == "queued" or c.get("round") == round_idx for c in tree_data["evolved_pool"]
+):
+    phase(f"Round {round_idx}: Trace-Driven Idea Evolution (Exploitation + Exploration)")
+    evolved = await agent(
+        f"Inspect ALL historical trials in `{project_dir}/EXPERIMENTS.tsv` (both `keep/good` successes AND `discard/bad` failures) "
+        f"plus `{project_dir}/HYPOTHESIS_TREE.json`.\n"
+        f"Consult `astra_consult` (`cwd='{project_dir}'`) to synthesize 1 high-leverage EVOLVED hypothesis for round {round_idx} "
+        f"that resolves empirical failure modes. Return the structured candidate without editing the tree.",
+        schema=EVOLVED_SCHEMA,
+        role=f"Round {round_idx} Trace Evolver",
+    )
+    register_candidate({**evolved, "round": round_idx}, "evolved")
+    tree_data["current_round"] = max(round_idx, tree_data.get("current_round", 0))
+    save_tree(project_dir, tree_data)
 
-tree_data = json.loads((Path(project_dir) / "HYPOTHESIS_TREE.json").read_text(encoding="utf-8"))
-top_seed = next((s for s in tree_data.get("seed_pool", []) if s.get("status") == "queued"), None)
-wave_candidates = [evolved] + ([top_seed] if top_seed else [])
+wave = select_wave(tree_data)
+wave_candidates = [c for c in wave["candidates"] if c["status"] == "queued"]
+pending = [c for c in wave["candidates"] if c["status"] != "queued"]
 log(f"Wave {round_idx} candidates: {[c['id'] for c in wave_candidates]}")
 
 phase("Parallel Two-Fidelity Subset Experiment Design")
@@ -126,6 +160,12 @@ plans = await parallel(
         schema=SUBSET_PLAN_SCHEMA,
         role=f"Subset Planner ({cand['id']})",
     ),
-)
+) if wave_candidates else []
 
-print(json.dumps({"round": round_idx, "wave_plans": plans}, ensure_ascii=False, indent=2))
+print(json.dumps({
+    "round": round_idx,
+    "stop_exploration": wave["stop_exploration"],
+    "reason": wave.get("reason", ""),
+    "pending": pending,
+    "wave_plans": plans,
+}, ensure_ascii=False, indent=2))

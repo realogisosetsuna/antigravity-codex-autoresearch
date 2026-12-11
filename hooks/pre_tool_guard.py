@@ -5,6 +5,15 @@ Contract (protojson on stdin -> JSON on stdout):
 - `{"decision": "deny", "reason": "..."}`      : hard-block irreversible/policy-violating actions
 - `{"decision": "force_ask", "reason": "..."}` : require explicit human confirmation for high-impact actions
 - `{"decision": "allow"}`                      : pass authorized operations cleanly for unattended execution
+
+Shared-Account HPC Enhancements:
+- Enforces strict isolated workspace write boundaries (`isolation.enforce_write_boundary`) so tools
+  never write into shared `$HOME` (`/HOME/<acct>`) or sibling labmates' directories.
+- Hard-blocks multi-tenant collateral-damage commands (`pkill -u`, `killall`, `scancel -u`,
+  `tmux kill-server` without `-L <owner>` / `-S`, and shared `systemctl --user` mutations).
+- Protects active ScientistTwo evaluation locks and their hashed scripts and manifests.
+- Supports configurable Slurm policy (`scheduler.slurm_submit_policy`: `"allow"` | `"force_ask"` | `"deny"`)
+  while gating raw unverified `scancel <id>` in favor of ownership-verified `cluster_ctl.py slurm-cancel`.
 """
 
 from __future__ import annotations
@@ -13,13 +22,17 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import USER_HOME, load_cluster_config  # noqa: E402
+from ar_config import RuntimeProfile, load_cluster_config  # noqa: E402
+from lock_eval_protocol import LOCK_FILENAME  # noqa: E402
 
 LOG_FILE = HUB_ROOT / "logs" / "hooks.log"
 ALLOW_DECISION: dict[str, Any] = {"decision": "allow"}
@@ -27,15 +40,26 @@ ALLOW_DECISION: dict[str, Any] = {"decision": "allow"}
 
 def build_guard_context() -> dict[str, Any]:
     cfg, _ = load_cluster_config()
+    prof = RuntimeProfile(cfg)
+    ws = prof.workspace_root
     frozen = tuple(str(p) for p in (cfg.get("frozen_readonly_paths") or []) if p)
     prod = tuple(str(p) for p in (cfg.get("production_protected_paths") or []) if p)
-    cred_file = str(cfg.get("credential_file") or (USER_HOME / "agent.md"))
+    cred_file = str(cfg.get("credential_file") or (ws / "agent.md"))
     reserve_cfg = cfg.get("gpu_auto_reserve") or {}
     reserve_svc = str(reserve_cfg.get("service_name") or "").strip()
+    sched_cfg = cfg.get("scheduler") or {}
+    slurm_policy = str(sched_cfg.get("slurm_submit_policy") or "force_ask").strip().lower()
+    job_prefix = str(sched_cfg.get("job_name_prefix") or f"{prof.owner_tag}_").strip()
 
-    user_name = USER_HOME.name
+    user_name = ws.name
     roots = {
         "/",
+        "/HOME",
+        "/DEMOFS",
+        "/DEMOFS/sharedpool",
+        str(ws.parent),
+        str(ws),
+        str(prof.agy_home),
         "/mnt",
         "/mnt/data",
         "/mnt/data1",
@@ -51,14 +75,20 @@ def build_guard_context() -> dict[str, Any]:
         f"/mnt/nas2/{user_name}",
         "/mnt/workspace",
         "/home",
-        str(USER_HOME),
         "~",
     }
+    real_home = os.environ.get("HPCUSER_REAL_HOME", "").strip()
+    if real_home:
+        roots.add(real_home.rstrip("/") or "/")
+
     return {
+        "prof": prof,
         "frozen": frozen,
         "prod": prod,
         "cred_file": cred_file,
         "reserve_svc": reserve_svc,
+        "slurm_policy": slurm_policy,
+        "job_prefix": job_prefix,
         "roots": roots,
     }
 
@@ -73,10 +103,15 @@ def log_event(decision: str, tool_name: str, reason: str) -> None:
         pass
 
 
-def norm_path(p: str, cwd: str) -> str:
+def norm_path(p: str, cwd: str, prof: RuntimeProfile) -> str:
     if not p:
         return ""
-    expanded = Path(p).expanduser()
+    if p == "~":
+        expanded = prof.workspace_root
+    elif p.startswith("~/"):
+        expanded = prof.workspace_root / p[2:]
+    else:
+        expanded = Path(p).expanduser()
     if not expanded.is_absolute() and cwd:
         expanded = Path(cwd) / expanded
     try:
@@ -85,7 +120,22 @@ def norm_path(p: str, cwd: str) -> str:
         return str(expanded)
 
 
-def find_active_eval_lock(start_path: str) -> tuple[Path | None, set[str]]:
+def _is_inside_allowed_roots(target_path: str, prof: RuntimeProfile) -> bool:
+    if not prof.enforce_write_boundary or not prof.allowed_write_roots:
+        return True
+    for root in prof.allowed_write_roots:
+        r = root.rstrip("/")
+        if target_path == r or target_path.startswith(r + "/"):
+            return True
+    # Permit owner-namespaced scratch in /dev/shm, /var/tmp, /tmp
+    tag = prof.owner_tag
+    for scratch_prefix in (f"/dev/shm/{tag}", f"/var/tmp/{tag}", f"/tmp/{tag}"):
+        if target_path == scratch_prefix or target_path.startswith(scratch_prefix + "_") or target_path.startswith(scratch_prefix + "-"):
+            return True
+    return False
+
+
+def find_active_eval_lock(start_path: str, prof: RuntimeProfile) -> tuple[Path | None, set[str]]:
     """Discover active EVAL_PROTOCOL.lock.json walking up from `start_path` (v2 CoE I2 guard).
 
     Returns (lock_file_path, set_of_resolved_locked_file_paths). Pure opt-in: projects without
@@ -94,11 +144,17 @@ def find_active_eval_lock(start_path: str) -> tuple[Path | None, set[str]]:
     if not start_path:
         return None, set()
     p = Path(start_path).resolve(strict=False)
+    if not _is_inside_allowed_roots(str(p), prof):
+        return None, set()
     cur = p if p.is_dir() else p.parent
     for _ in range(12):
-        cand = cur / "EVAL_PROTOCOL.lock.json"
+        if not _is_inside_allowed_roots(str(cur), prof):
+            break
+        cand = cur / LOCK_FILENAME
         if cand.is_file():
             try:
+                if not _is_inside_allowed_roots(str(cand.resolve()), prof):
+                    raise ValueError("lock points outside the workspace")
                 data = json.loads(cand.read_text(encoding="utf-8"))
                 if not data.get("active", True):
                     return None, set()
@@ -109,31 +165,30 @@ def find_active_eval_lock(start_path: str) -> tuple[Path | None, set[str]]:
                         lp = cur / lp
                     locked.add(str(lp.resolve(strict=False)))
                 return cand.resolve(strict=False), locked
-            except Exception:
-                return None, set()
-        if cur == USER_HOME or cur.parent == cur:
+            except (OSError, AttributeError, ValueError, RuntimeError) as exc:
+                raise ValueError(f"cannot verify evaluation lock `{cand}`: {exc}") from exc
+        if cur == prof.workspace_root or cur.parent == cur:
             break
         cur = cur.parent
     return None, set()
 
 
-def check_file_mutation(target_path: str, ctx: dict[str, Any]) -> dict[str, Any]:
-    for frozen in ctx["frozen"]:
-        f_res = str(Path(frozen).resolve(strict=False))
-        if target_path == f_res or target_path.startswith(f_res + "/"):
-            return {
-                "decision": "deny",
-                "reason": f"Blocked by Auto-Research Guard: `{target_path}` is inside frozen raw data archive `{frozen}`.",
-            }
-
-    lock_file, locked_set = find_active_eval_lock(target_path)
-    if lock_file is not None:
+def check_eval_mutation(target_path: str, cwd: str, prof: RuntimeProfile) -> dict[str, Any]:
+    # Check both locations: a project may lock a shared evaluator by absolute path,
+    # and the agent can edit a project while its session stays at the hub root.
+    for start in (target_path, cwd):
+        try:
+            lock_file, locked_set = find_active_eval_lock(start, prof)
+        except ValueError as exc:
+            return {"decision": "force_ask", "reason": str(exc)}
+        if lock_file is None:
+            continue
         if target_path == str(lock_file):
             return {
                 "decision": "force_ask",
                 "reason": f"Modifying active evaluation protocol lock `{lock_file}` requires explicit human approval.",
             }
-        if target_path in locked_set:
+        if target_path in locked_set or any(lp.startswith(target_path.rstrip("/") + "/") for lp in locked_set):
             return {
                 "decision": "deny",
                 "reason": (
@@ -141,6 +196,88 @@ def check_file_mutation(target_path: str, ctx: dict[str, Any]) -> dict[str, Any]
                     f"in `{lock_file}`. Do not alter evaluation harnesses or test splits to improve scores."
                 ),
             }
+    return ALLOW_DECISION
+
+
+def check_eval_shell_mutation(cmd: str, cwd: str, prof: RuntimeProfile) -> dict[str, Any]:
+    """Check literal shell mutations. Stop verifies hashes independently of shell syntax."""
+    if not re.search(r"\b(rm|mv|cp|truncate|tee|sed|perl|install|shred|lock_eval_protocol|migrate_project_v2)\b|>", cmd):
+        return ALLOW_DECISION
+    lexer = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = cmd.split()
+    segment: list[str] = []
+    targets: list[str] = []
+    redirect = False
+    for token in tokens + [";"]:
+        if redirect:
+            targets.append(token)
+            redirect = False
+            continue
+        if token in (">", ">>", ">|", "&>", "&>>"):
+            redirect = True
+            continue
+        if token not in (";", "&&", "||", "|", "&", "(", ")"):
+            segment.append(token)
+            continue
+        name, *args = segment or [""]
+        name = Path(name).name
+        operands = [arg for arg in args if not arg.startswith("-")]
+        if name == "cd" and operands:
+            cwd = norm_path(operands[0], cwd, prof)
+        elif name in ("rm", "mv", "truncate", "tee", "shred"):
+            targets.extend(operands)
+        elif name in ("cp", "install"):
+            targets.extend(operands[-1:])
+        elif name in ("sed", "perl") and any(re.match(r"-(?:[a-z]*i|\-in-place)", a) for a in args):
+            targets.extend(operands)
+        # Updating an existing active lock through the CLI needs the same approval as editing it.
+        if ("lock" in args and any(t.endswith("lock_eval_protocol.py") for t in segment)) or (
+            "--lock-files" in args and any(t.endswith("migrate_project_v2.py") for t in segment)
+        ):
+            project = "."
+            for i, arg in enumerate(args):
+                if arg == "--project-dir" and i + 1 < len(args):
+                    project = args[i + 1]
+                elif arg.startswith("--project-dir="):
+                    project = arg.split("=", 1)[1]
+            targets.append(str(Path(project) / LOCK_FILENAME))
+        for target in dict.fromkeys(targets):
+            result = check_eval_mutation(norm_path(target, cwd, prof), cwd, prof)
+            if result["decision"] != "allow":
+                return result
+        segment.clear()
+        targets.clear()
+    return ALLOW_DECISION
+
+
+def check_file_mutation(target_path: str, ctx: dict[str, Any], cwd: str = "") -> dict[str, Any]:
+    prof: RuntimeProfile = ctx["prof"]
+
+    for frozen in ctx["frozen"]:
+        f_res = str(Path(frozen).resolve(strict=False))
+        if target_path == f_res or target_path.startswith(f_res.rstrip("/") + "/"):
+            return {
+                "decision": "deny",
+                "reason": f"Blocked by Auto-Research Guard: `{target_path}` is inside frozen raw data archive `{frozen}`.",
+            }
+
+    if not _is_inside_allowed_roots(target_path, prof):
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Blocked by Shared-Account Isolation Guard: `{target_path}` is outside isolated workspace "
+                f"`{', '.join(prof.allowed_write_roots)}`."
+            ),
+        }
+
+    eval_decision = check_eval_mutation(target_path, cwd, prof)
+    if eval_decision["decision"] != "allow":
+        return eval_decision
 
     cred_res = str(Path(ctx["cred_file"]).resolve(strict=False))
     if target_path == cred_res:
@@ -149,7 +286,7 @@ def check_file_mutation(target_path: str, ctx: dict[str, Any]) -> dict[str, Any]
             "reason": f"Modifying `{cred_res}` (SSH credential store) requires explicit human approval.",
         }
 
-    root_agents = str((USER_HOME / "AGENTS.md").resolve(strict=False))
+    root_agents = str((prof.workspace_root / "AGENTS.md").resolve(strict=False))
     if target_path == root_agents:
         return {
             "decision": "force_ask",
@@ -158,10 +295,10 @@ def check_file_mutation(target_path: str, ctx: dict[str, Any]) -> dict[str, Any]
 
     for prod in ctx["prod"]:
         p_res = str(Path(prod).resolve(strict=False))
-        if target_path == p_res or target_path.startswith(p_res + "/"):
+        if target_path == p_res or target_path.startswith(p_res.rstrip("/") + "/"):
             return {
                 "decision": "force_ask",
-                "reason": f"Writing directly inside formal production directory `{prod}` requires human confirmation.",
+                "reason": f"Writing directly inside protected experiment/production directory `{prod}` requires human confirmation.",
             }
 
     return ALLOW_DECISION
@@ -172,7 +309,34 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
     if not s:
         return ALLOW_DECISION
 
-    # 1. Enforce GPU auto-reserve daemon redlines when configured
+    prof: RuntimeProfile = ctx["prof"]
+
+    # 1. Shared-UID multi-tenant collateral-damage redlines (hard deny)
+    if prof.isolated_mode:
+        if re.search(r"(^|[;&|()\s])(killall|pkill\s+-[a-zA-Z]*[uU]|skill\s+-u|kill\s+-9?\s*-1)\b", s):
+            return {
+                "decision": "deny",
+                "reason": "Blocked by Shared-Account Isolation Guard: User-wide `pkill -u` / `killall` / `kill -1` would kill labmates' processes sharing this UID. Target exact owned PIDs only.",
+            }
+        if re.search(r"(^|[;&|()\s])scancel\b.*(\s-u\b|\s--user\b)", s):
+            return {
+                "decision": "deny",
+                "reason": "Blocked by Shared-Account Isolation Guard: `scancel -u` would cancel ALL labmates' Slurm jobs on this shared UID. Use `cluster_ctl.py slurm-cancel --job-id <ID>` instead.",
+            }
+        if re.search(r"\btmux\b.*\bkill-server\b", s) and not re.search(
+            r"\btmux\s+(-L\s+" + re.escape(prof.owner_tag) + r"|-S\s+\S*" + re.escape(prof.owner_tag) + r")", s
+        ):
+            return {
+                "decision": "deny",
+                "reason": f"Blocked by Shared-Account Isolation Guard: `tmux kill-server` without `-L {prof.tmux_socket_name}` would terminate labmates' shared default tmux server.",
+            }
+        if re.search(r"\bsystemctl\b.*--user\b.*\b(enable|disable|start|stop|restart|reload|daemon-reload|mask)\b", s):
+            return {
+                "decision": "deny",
+                "reason": "Blocked by Shared-Account Isolation Guard: Mutating shared `systemd --user` units is prohibited on shared HPC accounts; use `setup_local_mihomo.py` user-space supervisor instead.",
+            }
+
+    # 2. Enforce GPU auto-reserve daemon redlines when configured
     reserve_svc = ctx["reserve_svc"]
     if reserve_svc:
         svc_stem = reserve_svc.removesuffix(".service")
@@ -203,43 +367,131 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                 "reason": "Blocked by Auto-Research Guard: `control.sh watch --all` (or `watch` without `--gpus <ID>`) is prohibited because it clears `excluded_gpus` used by active production/sessions.",
             }
 
-    # 2. Gate Slurm commands with explicit confirmation
-    if re.search(r"(^|[;&|()\s])(sbatch|srun|salloc|scancel)\b", s):
+    # 3. Slurm submission & ownership-verified cancellation policy
+    if re.search(r"(^|[;&|()\s])scancel\b", s) and "cluster_ctl.py" not in s:
+        policy = ctx["slurm_policy"]
+        if policy == "allow" and prof.isolated_mode:
+            # Extract all scancel segments and verify every target is owned by this isolated workspace
+            owned_prefix = f"{prof.owner_tag}_"
+            ws_str = str(prof.workspace_root)
+            all_verified = True
+            deny_msg = ""
+            for m_sc in re.finditer(r"(?:^|[;&|()\s])scancel\s+([^;&|\n]+)", s):
+                toks = [t.strip("\"'") for t in m_sc.group(1).split() if t.strip("\"'")]
+                if not toks:
+                    all_verified = False
+                    break
+                idx = 0
+                while idx < len(toks):
+                    tk = toks[idx]
+                    if tk in ("-n", "--name") and idx + 1 < len(toks):
+                        if not toks[idx + 1].startswith(owned_prefix):
+                            deny_msg = f"Blocked by Shared-Account Isolation Guard: `scancel -n {toks[idx + 1]}` does not match owner prefix `{owned_prefix}`."
+                            all_verified = False
+                            break
+                        idx += 2
+                        continue
+                    if tk.startswith("--name="):
+                        val = tk.split("=", 1)[1]
+                        if not val.startswith(owned_prefix):
+                            deny_msg = f"Blocked by Shared-Account Isolation Guard: `scancel {tk}` does not match owner prefix `{owned_prefix}`."
+                            all_verified = False
+                            break
+                        idx += 1
+                        continue
+                    if tk in ("-q", "-v", "--quiet", "--verbose"):
+                        idx += 1
+                        continue
+                    if tk.isdigit() and shutil.which("scontrol"):
+                        try:
+                            r_ctl = subprocess.run(
+                                ["scontrol", "show", "job", "-o", tk],
+                                capture_output=True,
+                                text=True,
+                                timeout=4,
+                            )
+                            if r_ctl.returncode == 0 and r_ctl.stdout.strip():
+                                out_ctl = r_ctl.stdout.strip()
+                                m_jn = re.search(r"\bJobName=(\S+)", out_ctl)
+                                m_wd = re.search(r"\bWorkDir=(\S+)", out_ctl)
+                                jn = m_jn.group(1) if m_jn else ""
+                                wd = m_wd.group(1) if m_wd else ""
+                                if jn.startswith(owned_prefix) or wd == ws_str or wd.startswith(ws_str.rstrip("/") + "/"):
+                                    idx += 1
+                                    continue
+                                deny_msg = (
+                                    f"Blocked by Shared-Account Isolation Guard: Slurm job `{tk}` belongs to another user session "
+                                    f"(JobName={jn}, WorkDir={wd})."
+                                )
+                                all_verified = False
+                                break
+                        except Exception:
+                            pass
+                    all_verified = False
+                    break
+                if not all_verified:
+                    break
+            if deny_msg:
+                return {"decision": "deny", "reason": deny_msg}
+            if all_verified:
+                return check_eval_shell_mutation(s, cwd, prof)
+
         return {
             "decision": "force_ask",
-            "reason": "Slurm submission/cancellation requires explicit human confirmation (Auto Research runs directly on authorized GPUs by default).",
+            "reason": "Raw `scancel` on an unverified job ID requires human confirmation on shared accounts. Prefer `python3 scripts/cluster_ctl.py slurm-cancel --job-id <ID>`.",
         }
 
-    # 3. Block sudo / system-level destructive utilities
+    if re.search(r"(^|[;&|()\s])(sbatch|srun|salloc)\b", s):
+        policy = ctx["slurm_policy"]
+        if policy == "deny":
+            return {
+                "decision": "deny",
+                "reason": "Blocked by Auto-Research Guard: Slurm job submission is disabled in cluster configuration.",
+            }
+        if policy == "allow":
+            # Block indefinite interactive `salloc` in unattended mode
+            if re.search(r"(^|[;&|()\s])salloc\b", s):
+                return {
+                    "decision": "force_ask",
+                    "reason": "Interactive `salloc` blocks unattended execution; submit non-interactive batch jobs via `cluster_ctl.py slurm-submit` or `sbatch`.",
+                }
+        else:
+            return {
+                "decision": "force_ask",
+                "reason": "Slurm submission/cancellation requires explicit human confirmation (set `scheduler.slurm_submit_policy = \"allow\"` in `config/cluster.local.json` for Slurm-based GPU clusters).",
+            }
+
+    # 4. Block sudo / system-level destructive utilities
     if re.search(r"(^|[;&|()\s])(sudo|mkfs(\.\w+)?|fdisk|parted|shutdown|reboot|poweroff)\b", s):
         return {
             "decision": "deny",
             "reason": "Blocked by Auto-Research Guard: System privilege escalation / disk formatting / power commands are prohibited.",
         }
 
-    # 4. Prevent echoing or deleting credential / proxy subscription files
-    if re.search(r"(agent\.md|\.codex/auth\.json|\.config/mihomo/ai-research)", s):
-        if re.search(r"\b(rm|mv|cp)\b.*(agent\.md|\.config/mihomo/ai-research)", s):
+    # 5. Prevent echoing or deleting credential / OAuth / proxy subscription files
+    secret_pat = r"(agent\.md|\.codex/auth\.json|\.config/mihomo/ai-research|\.isolated-agy/mihomo/(config\.yaml|providers)|antigravity-oauth-token|jetski_state\.pbtxt)"
+    if re.search(secret_pat, s):
+        if re.search(r"\b(rm|mv|cp)\b.*" + secret_pat, s):
             return {
                 "decision": "deny",
-                "reason": "Blocked by Auto-Research Guard: Deleting, moving, or copying credential/proxy config files is prohibited.",
+                "reason": "Blocked by Auto-Research Guard: Deleting, moving, or copying credential/OAuth/proxy config files is prohibited.",
             }
-        if re.search(r"\b(cat|head|tail|nl|less|more|bat|sed|awk|grep|strings)\b.*(agent\.md|\.codex/auth\.json|\.config/mihomo/ai-research)", s):
+        if re.search(r"\b(cat|head|tail|nl|less|more|bat|sed|awk|grep|strings)\b.*" + secret_pat, s):
             return {
                 "decision": "deny",
-                "reason": "Blocked by Auto-Research Guard: Never print `agent.md`, `auth.json`, or Mihomo subscription config contents to terminal stdout/logs.",
+                "reason": "Blocked by Auto-Research Guard: Never print credential, OAuth token, or Mihomo subscription config contents to terminal stdout/logs.",
             }
 
-    # 5. Prevent Codex CLI invocations with full unsandboxed bypass during automated runs
-    if re.search(r"\bcodex\b", s) and (
+    # 6. Prevent Codex CLI invocations with full unsandboxed bypass during automated runs
+    if re.search(r"\b([a-zA-Z0-9_-]*codex)\b", s) and (
         "--dangerously-bypass-approvals-and-sandbox" in s or "danger-full-access" in s
     ):
         return {
             "decision": "deny",
-            "reason": "Blocked by Auto-Research Guard: Do not invoke `codex` with `danger-full-access` or `--dangerously-bypass-approvals-and-sandbox`; use `-s read-only`, `-s workspace-write`, or the `auto-research-codex` MCP tools.",
+            "reason": "Blocked by Auto-Research Guard: Do not invoke `codex` with `danger-full-access` or `--dangerously-bypass-approvals-and-sandbox`; use `-s read-only`, `-s workspace-write`, or the `astra` MCP tools.",
         }
 
-    # 6. Protect frozen raw archive directories from mutation/deletion
+    # 7. Protect frozen raw archive directories from mutation/deletion
     for frozen in ctx["frozen"]:
         base_name = Path(frozen).name
         if frozen in s or (base_name and f"{base_name}_nas2" in s):
@@ -251,56 +503,40 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                     "reason": f"Blocked by Auto-Research Guard: `{frozen}` is a frozen raw archive and must not be modified or deleted.",
                 }
 
-    # 7. Check `rm` commands against critical root paths and formal production directories
+    # 8. Check `rm` commands against critical root paths, out-of-workspace paths, and protected directories
     if re.search(r"(^|[;&|()\s])rm\s+", s):
         for m in re.finditer(r"(?:^|[;&|()\s])rm\s+([^;&|\n]+)", s):
             arg_segment = m.group(1)
             tokens = [t.strip("\"'") for t in arg_segment.split() if not t.startswith("-")]
             for tok in tokens:
                 clean = tok.rstrip("/") or "/"
-                resolved = norm_path(clean, cwd).rstrip("/") or "/"
+                resolved = norm_path(clean, cwd, prof).rstrip("/") or "/"
                 if clean in ctx["roots"] or resolved in ctx["roots"] or tok in ("*", "/*", "~/*"):
                     return {
                         "decision": "deny",
                         "reason": f"Blocked by Auto-Research Guard: Refusing `rm` on critical root directory `{tok}` (`{resolved}`).",
                     }
+                if not _is_inside_allowed_roots(resolved, prof):
+                    return {
+                        "decision": "deny",
+                        "reason": f"Blocked by Shared-Account Isolation Guard: Refusing `rm` outside isolated workspace (`{resolved}`).",
+                    }
                 for prod in ctx["prod"]:
                     p_res = str(Path(prod).resolve(strict=False))
-                    if resolved == p_res or resolved.startswith(p_res + "/"):
+                    if resolved == p_res or resolved.startswith(p_res.rstrip("/") + "/"):
                         return {
                             "decision": "force_ask",
-                            "reason": f"Deleting files under formal production directory `{prod}` requires explicit human confirmation.",
+                            "reason": f"Deleting files under protected directory `{prod}` requires explicit human confirmation.",
                         }
 
-    # 8. Gate irreversible Git history rewrites with human confirmation
+    # 9. Gate irreversible Git history rewrites with human confirmation
     if re.search(r"\bgit\s+(push\s+.*--force|push\s+-f\b|reset\s+--hard\b|clean\s+-[a-zA-Z]*f)", s):
         return {
             "decision": "force_ask",
             "reason": "Destructive Git operation (`push --force` / `reset --hard` / `clean -f`) requires human confirmation.",
         }
 
-    # 9. Enforce active EVAL_PROTOCOL.lock.json against shell overwrites/deletions (v2 CoE I2 guard)
-    lock_file, locked_set = find_active_eval_lock(cwd)
-    if lock_file is not None and locked_set:
-        proj_root = lock_file.parent
-        for lp_str in locked_set:
-            lp = Path(lp_str)
-            candidates = {lp_str, lp.name}
-            try:
-                candidates.add(str(lp.relative_to(proj_root)))
-            except ValueError:
-                pass
-            if any(c and c in s for c in candidates):
-                if re.search(r"\b(rm|mv|cp|truncate|sed\s+-i|perl\s+-i)\b", s) or re.search(r"(>|>>)\s*[^\s]*" + re.escape(lp.name), s):
-                    return {
-                        "decision": "deny",
-                        "reason": (
-                            f"Blocked by CoE Specification Guard (I2): Shell mutation of locked evaluation file "
-                            f"`{lp_str}` (locked by `{lock_file}`) is prohibited."
-                        ),
-                    }
-
-    return ALLOW_DECISION
+    return check_eval_shell_mutation(s, cwd, prof)
 
 
 def main() -> int:
@@ -313,13 +549,16 @@ def main() -> int:
         tool_call = payload.get("toolCall") or {}
         tool_name = str(tool_call.get("name") or "")
         args = tool_call.get("args") or {}
-        cwd = str(payload.get("cwd") or USER_HOME)
         ctx = build_guard_context()
+        prof: RuntimeProfile = ctx["prof"]
+        cwd = str(payload.get("cwd") or prof.workspace_root)
+        if tool_name == "run_command" and args.get("Cwd"):
+            cwd = norm_path(str(args["Cwd"]), cwd, prof)
 
         result: dict[str, Any] = ALLOW_DECISION
         if tool_name in ("write_file", "edit_file"):
-            target = norm_path(str(args.get("Path") or ""), cwd)
-            result = check_file_mutation(target, ctx)
+            target = norm_path(str(args.get("Path") or ""), cwd, prof)
+            result = check_file_mutation(target, ctx, cwd)
         elif tool_name == "run_command":
             cmd = str(args.get("CommandLine") or "")
             result = check_shell_command(cmd, cwd, ctx)

@@ -1,45 +1,34 @@
 ---
 name: astra-collab
 description: >-
-  Protocol for pairing Gemini 4 Carbon (Antigravity) with GPT-6.3-Astra (`ultra` reasoning effort
-  by default) via the `astra` MCP server (`astra_consult`, `astra_code`,
-  `astra_resume`, `astra_review`, `astra_wait`). Activate whenever you need Astra Ultra to author
-  complex experiment code, audit changes before GPU runs, debate hypotheses, or break research blockers.
+  Pair Gemini 4 Carbon (Antigravity) with GPT-6.3-Astra (ultra by default) via the astra MCP server.
+  Use astra_consult, astra_code, astra_resume, astra_review and astra_wait to implement complex
+  experiments, audit GPU runs, verify hypotheses, resolve blockers and track background work.
 ---
 
-# Carbon × Astra Ultra Collaboration Guide
+# Carbon × Astra Ultra collaboration
 
-The four task tools in the `astra` (`auto-research_astra`) MCP server invoke **GPT-6.3-Astra** with **`reasoning_effort="ultra"`** (*Maximum reasoning with automatic task delegation*) by default, backed by a **60-minute (`timeoutSeconds: 3600`)** per-request MCP timeout and a multi-threaded streaming job runner.
+The four task tools on the `astra` MCP server (`auto-research_astra`) default to GPT-6.3-Astra with `reasoning_effort="ultra"`. This also applies to `astra_resume` on existing threads. The local bridge uses isolated SQLite, a multithreaded streaming runner and a 3600s MCP request timeout.
 
-## 1. Escalation Policy & Effort Right-Sizing
+## 1. When to call Astra
 
-Handle routine file edits, data inspection, glue scripts, and cluster scheduling yourself. Call Astra at high-leverage inflection points:
-1. **0-to-1 Core Module Implementation (`astra_code`)**: Custom losses, samplers, model architectures, complex feature pipelines, or distributed evaluation logic (`ultra`).
-2. **Stuck >= 2 Iterations (`astra_consult` -> `astra_resume`)**: Non-converging loss, NaN/OOM mysteries, metric regressions, or paper/architecture synthesis. Summarize evidence in `BLOCKERS.md` first and point Astra at exact files and line ranges rather than asking open-ended repo-wide scans.
-3. **Pre-Flight Audit Before GPU Runs (`astra_review`)**: Mandatory independent check for train/val/test leakage, metric bugs, shape/broadcasting traps, cross-node path mismatches, and `CUDA_VISIBLE_DEVICES` safety before multi-hour or cross-node GPU runs.
-4. **Effort selection**
-   - Default to `ultra` for new hypotheses, interpreting results, mathematical derivations, attribution and independent review. Use `high` for a small local check.
-   - Use `persistent` only when repeated steps have a verifiable exit condition. For example, ask `astra_code` to reproduce a failing CPU test in its worktree, fix it and rerun the specified regression suite. Bound attempts and runtime, and request a blocker report when the budget runs out. Do not delegate GPU scheduling or open-ended score optimization.
+Carbon handles routine edits, data inspection, cluster scheduling and the primary research ledger.
+
+- Use `astra_consult` to review hypotheses, mathematical derivations, attribution and results. After two stalled iterations or an unexpected regression, summarize the evidence in `BLOCKERS.md`, including exact files, line ranges and metrics. Continue the discussion with `astra_resume`.
+- Use `astra_code` for new core modules such as model architectures, samplers and distributed evaluation.
+- Run `astra_review` before multi-GPU, multi-hour or cross-node training. Check leakage, metrics, shape errors, paths, GPU mapping and `/dev/shm` safety. Resolve all `[BLOCKER]` and `[MAJOR]` findings before launch.
+- Keep `ultra` for research decisions, audits and complex implementation. Use `high` for small local checks. Choose `persistent` only for bounded multi-step work with a verifiable exit condition. For example, reproduce a failing CPU test, fix it in the isolated worktree and rerun the specified regression suite. Give an attempt limit, runtime budget and blocker reporting instructions. Keep GPU scheduling and research direction with Carbon.
 
 ## 2. Waiting for results
 
-- Ordinary calls wait for completion by default (process budget 2400s, cap 3600s). Pass `background=true` or a shorter `wait_sec` to work in parallel. A single wait returns by 3540s to fit inside the 3600s MCP request timeout.
-- `reasoning_effort="persistent"` immediately returns a `job_id`, even with `background=false`. The process budget defaults to 7200s and can be shortened with `timeout_sec` (30–7200s). Keep this MCP session alive until the result is collected.
-- Record each exact ID with the project. Use `astra_wait(job_id="<job_id>", wait_sec=600)` to check progress or collect the result. A timeout or cancellation can leave partial text. Treat it as incomplete. Never use `latest` to identify a particular concurrent run.
+- Ordinary calls wait by default. Leave `timeout_sec` unset for the 2400s process budget (3600s cap, minimums of 1800s for `ultra` and 900s for `high`). Use `background=true` or a shorter `wait_sec` for parallel preparation. A single wait returns by 3540s, within the 3600s request limit. Progress notifications use a 15s heartbeat.
+- `reasoning_effort="persistent"` immediately returns a `job_id` even with `background=false`. Its default budget is 7200s. Use `timeout_sec` to shorten it (30–7200s). Keep the MCP session alive until the result is collected.
+- Save each exact `job_id` with the project and call `astra_wait(job_id="<job_id>", wait_sec=600)` to inspect progress or retrieve the result. A timeout or cancellation may leave incomplete output. After a disconnect, check `logs/astra_calls/` for a matching audit record before retrying. Never use `latest` to identify a particular concurrent call.
 
-## 3. Tool Reference & Worktree Merge Flow
+## 3. Sandbox and integration
 
-- **`astra_consult(prompt, cwd, reasoning_effort="ultra", background=False, output_schema=...)`**:
-  - Strict `read-only` mode. Point Astra at exact paths/line ranges; save the returned `thread_id` for `astra_resume`.
-- **`astra_resume(thread_id, prompt, cwd, writable=False, reasoning_effort="ultra", background=False)`**:
-  - Continues the existing `thread_id` with the configured model and effort, including when upgrading an older thread.
-- **`astra_code(prompt, cwd, use_worktree=True, enable_network=True, add_dirs=[...], reasoning_effort="ultra", background=False)`**:
-  - Astra implements and tests the module in an isolated Git worktree (`workspace-write` + network enabled) and reports its worktree path and branch.
-  - **Integration step (owned by Carbon)**:
-    1. Inspect diff (`git -C <cwd> diff HEAD..<astra_branch>` or against the reported worktree path);
-    2. Run smoke test locally or on target GPU node via `cluster_ctl.py exec`;
-    3. Merge/cherry-pick into the main branch and log the trial in `EXPERIMENTS.tsv`.
-- **`astra_review(cwd, base_branch=..., commit_sha=..., focus_prompt=..., reasoning_effort="ultra", background=False)`**:
-  - Resolve all `[BLOCKER]` and `[MAJOR]` findings before launching full GPU training.
-- **`astra_wait(job_id="<job_id>", wait_sec=600, cancel=False)`**:
-  - Polls or awaits an in-flight Astra job, or recovers the latest completed run from memory / `logs/astra_calls/`.
+- `astra_consult(prompt, cwd, output_schema=...)` runs read-only. Provide precise evidence and save the returned `thread_id`.
+- `astra_resume(thread_id, prompt, cwd, writable=False)` continues that thread. On `login01`, inline key code and raw JSON metrics in read-only prompts and request analysis without shell commands because the sandbox may be unable to spawn `/bin/sh`.
+- `astra_code(prompt, cwd, use_worktree=True, enable_network=True, add_dirs=[...])` works in a separate Git worktree with `workspace-write`. Keep writable directories inside the isolated workspace. Inspect the actual worktree diff and any committed changes, smoke-test locally or via `cluster_ctl.py`, then merge or cherry-pick the verified changes and log the trial.
+- `astra_review(cwd, base_branch=..., commit_sha=..., focus_prompt=...)` provides independent read-only review. Select a commit or a base branch when applicable.
+- `astra_wait(job_id="<job_id>", wait_sec=600, cancel=False)` polls the specified job. Use its final status and complete output when making decisions.

@@ -1,25 +1,37 @@
-# Auto Research Operating Discipline (Carbon × Astra Ultra, Multi-Node GPU)
+# Auto Research Operating Discipline (Carbon × Astra Ultra, Shared HPC)
 
-When working inside an Auto Research project (any repository containing `RESEARCH_PLAN.md` or `RESEARCH_GOAL.json`, or tasks under the Auto Research hub):
+Apply these rules inside the Auto Research hub and projects containing `RESEARCH_PLAN.md` or `RESEARCH_GOAL.json`.
 
-1. **Closed-Loop Scientific Execution (ScientistTwo-Enhanced v2.0)**:
-   - Follow the two-fidelity funnel: `Limitation Diagnosis -> Subset Screening (Good / Engineer<=2 / Bad) -> Full-Set Multi-Benchmark Validation -> Single-Factor Attribution Ablation -> CoE Integrity Audit`.
-   - Never alter locked evaluation harnesses or test split manifests (`EVAL_PROTOCOL.lock.json`) to inflate metrics.
-   - Record every trial into `EXPERIMENTS.tsv` via `scripts/log_experiment.py` (with `--tier subset|full|ablation|rebuttal`, exact Git SHA, primary + guardrail metrics, and decision). Prune zero-gain complexity after ablation and report negative ablations faithfully in `CANONICAL_STORYLINE.md`.
-   - Monitor long local or remote GPU jobs asynchronously via `schedule` + `scripts/cluster_ctl.py check-job` rather than `sleep` loops.
+## 1. ScientistTwo research loop
 
-2. **Single-Writer Dual-Agent Collaboration (Gemini 4 Carbon + GPT-6.3-Astra `ultra`)**:
-   - You (Gemini 4 Carbon) own the primary working tree, experiment ledger, and cross-node GPU scheduling.
-   - Use the `astra` MCP tools with GPT-6.3-Astra. Keep `ultra` for hard questions, result interpretation, attribution and review. The same model and effort defaults apply to `astra_resume` on existing threads.
-   - Choose `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, a budget and a stop condition. It always runs in the background (up to 7200s). Save its `job_id` and use `astra_wait(job_id="<exact ID>", wait_sec=600)`. Keep the MCP server alive. Carbon retains GPU scheduling and research direction.
-   - Default to read-only consultation (`astra_consult` / `astra_review`); when delegating code authoring (`astra_code`), keep `use_worktree: true` so Astra edits an isolated Git worktree, then verify and merge cleanly.
-   - Escalate to Astra (`ultra`) at high-leverage points: (a) 0-to-1 core algorithm/module authoring, (b) >=2 consecutive stalled iterations or unresolved bugs, (c) mandatory `astra_review` before launching multi-GPU or cross-node training runs, or (d) mathematical/statistical verification.
+- Diagnose a limitation and test a falsifiable hypothesis with a minimal implementation. Screen the candidate on a representative subset (`good`, `engineer` for at most two rounds, or `bad`). Validate promising candidates across full benchmarks, then run single-factor attribution ablations and the four CoE integrity checks.
+- Preserve locked evaluation code and split manifests (`EVAL_PROTOCOL.lock.json`). Never fabricate or extrapolate metrics.
+- Record every trial in `EXPERIMENTS.tsv` via `scripts/log_experiment.py`. Include `--tier baseline_sub|baseline_full|subset|full|ablation|rebuttal`, lineage, exact Git SHA, cluster/partition/node, GPUs, job ID, hyperparameters, primary and guardrail metrics, and decision. Remove zero-gain complexity and document negative ablations in `CANONICAL_STORYLINE.md`.
+- Use the `auto-research` skill for migration, screening and goal gates. Use `paper-orchestra` for publication, peer review and experimental rebuttals.
 
-3. **Multi-Node GPU Scheduling, Standby Reserve SOP & Storage**:
-   - Never echo SSH credentials or subscription secrets to stdout, argv, or logs. Always use `scripts/cluster_ctl.py` (zero-echo SSH built in, configured via `config/cluster.local.json`).
-   - **Standby GPU Reserve SOP (when `RESERVED_BY_US` / `gpu_reserve_24h` is active on a host)**:
-     1. Run `cluster_ctl.py status`: `RESERVED_BY_US` GPUs appear ~100% busy in raw `nvidia-smi` because our standby daemon holds them, and ARE claimable; `EXCLUDED_IN_USE` GPUs belong to active production or other sessions — **never touch another task's `excluded_gpus`**.
-     2. Before launching on a `RESERVED_BY_US` GPU `<ID>`, atomically claim & exempt it with `control.sh release --gpus <ID>` (never use `stop` or `kill`, never omit `--gpus`, and keep `<ID>` exempted across all rounds of an Auto Research loop).
-     3. Bind explicitly with `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<ID>` (`cluster_ctl.py exec/launch-bg --gpus <ID>` sets both automatically).
-     4. Return borrowed `<ID>` via `control.sh watch --gpus <ID>` only after ALL experiment rounds finish (never run `watch --all`).
-   - **Storage & Transfer**: `/mnt/data*` disks are node-local (not shared across hosts); shared NAS mounts are read directly where mounted (frozen raw archives are strictly read-only); use `cluster_ctl.py sync` (`rsync`) to push code to remote nodes and pull metrics/winning checkpoints back. Read `skills/auto-research/references/cluster_gpu_storage.md` before cross-node runs.
+## 2. Single-writer collaboration
+
+- Gemini 4 Carbon owns the primary working tree, research direction, ledger and GPU scheduling.
+- The `astra` MCP server uses GPT-6.3-Astra with `ultra` effort by default for `astra_consult`, `astra_code`, `astra_resume` (including existing threads) and `astra_review`. Keep the isolated SQLite runtime and 3600s MCP request timeout. Leave `timeout_sec` unset for typical calls. Use `background=true` for parallel preparation.
+- Use `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, budget and stop condition. It always runs in the background for up to 7200s. Keep the MCP server alive, save each exact job ID and call `astra_wait(job_id="<exact ID>", wait_sec=600)`.
+- Consult and review in read-only mode. Keep `use_worktree=true` for `astra_code`, then inspect, test and integrate its changes.
+- Call Astra Ultra for new core algorithms, math or statistical verification, result interpretation, attribution, abnormal regressions and two consecutive stalled iterations. Run `astra_review` before multi-GPU, multi-hour or cross-node training.
+
+## 3. Shared-account isolation
+
+- With isolation enabled, keep files, configs, caches, logs and checkpoints in the isolated workspace. Compute jobs use per-job scratch as described below. Never write in shared `/HOME/<acct>` or sibling users' directories. Keep SSH, OAuth and subscription secrets out of output, arguments and logs.
+- Never run `pkill -u`, `killall`, `scancel -u`, unisolated `tmux kill-server` or shared `systemctl --user`. Use the private `tmux -L hpcuser_ar` server. Cancel jobs exclusively via `cluster_ctl.py slurm-cancel --job-id <ID>` after verifying cluster and workspace ownership.
+
+## 4. GPU scheduling
+
+- Read `skills/auto-research/references/cluster_gpu_storage.md` and inspect `python3 "$AUTO_RESEARCH_HOME/scripts/cluster_ctl.py" status` before scheduling. Use `schedule` for asynchronous monitoring.
+- On `login01`, read `/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/docs/SINGLE_ACCOUNT_DUAL_SLURM_GUIDE.md`. Use `cluster_ctl.py` for `status`, `slurm-submit`, `slurm-check --job-id <ID> --workdir <project_dir> --probe-gpus` and `slurm-cancel`. Job IDs are cluster-specific.
+  - **DemoCluster-A** uses the default shell. Request `--exclusive`, never `--gres` or `-G`. Keep `temp/gpu08` names neutral without `hpcuser`, limit each job to 2h and use resumable checkpoints with `USR1` and `--dependency afterany:<job_id>`. Log `democluster-a:<partition>/<node>`.
+  - **DemoCluster-I** requires a subshell for every operation, including status, polling and cancellation. Use `(source /usr/local/slurm.secondary/env.sh && ...)`. Request `--gres=gpu:a800:<N>` on `ai`. For partial allocations, omit `--exclusive` and `--gpus` and leave `CUDA_VISIBLE_DEVICES` to cgroups. Inspect `CfgTRES - AllocTRES` via `scontrol show node -o 'gpu[16-19]'` in that subshell. Log `democluster-i:ai/<node>`.
+  - Pre-stage weights, data and dependencies on shared Lustre from the login node. Set `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` on compute nodes. Use `/dev/shm/hpcuser_${SLURM_JOB_ID}` for temporary files and Triton, Inductor and CUDA caches with an EXIT cleanup trap.
+- In direct SSH mode only, check `IDLE`, `RESERVED_BY_US` and `EXCLUDED_IN_USE` via `status`. Never touch excluded GPUs. Use the standby reserve procedure in the storage reference together with `launch-bg`, `check-job` and `sync`.
+
+## 5. User standing orders and Lustre quota
+
+- At session start, after context compaction and before launching each experiment stage, read `/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/docs/USER_LONG_TERM_STANDING_ORDERS.md`. Honor current GPU and storage limits and update the document when the user gives a new persistent instruction.
+- Check `/usr/bin/lfs quota -g labgroup /DEMOFS/sharedpool/labgroup/labacct6/hpcuser`. Keep `MIN_SAFE_FREE_GIB = 140.0` and `HARD_PAUSE_FREE_GIB = 100.0` in all supervisors. Proactively archive or clean obsolete assets under the isolated workspace per the standing orders.

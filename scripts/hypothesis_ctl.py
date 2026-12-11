@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ar_config import project_path
+
 TREE_FILENAME = "HYPOTHESIS_TREE.json"
 
 
@@ -39,14 +41,14 @@ def default_tree(project_name: str) -> dict[str, Any]:
 
 
 def load_tree(proj_dir: Path) -> dict[str, Any]:
-    tp = proj_dir / TREE_FILENAME
+    tp = project_path(proj_dir / TREE_FILENAME)
     if not tp.is_file():
         return default_tree(proj_dir.name)
     return json.loads(tp.read_text(encoding="utf-8"))
 
 
 def save_tree(proj_dir: Path, data: dict[str, Any]) -> Path:
-    tp = proj_dir / TREE_FILENAME
+    tp = project_path(proj_dir / TREE_FILENAME, write=True)
     # Keep seed_pool sorted descending by novelty_score (s_i >= s_j)
     data["seed_pool"] = sorted(
         data.get("seed_pool") or [],
@@ -65,8 +67,8 @@ def find_item(data: dict[str, Any], item_id: str) -> dict[str, Any] | None:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
-    tp = proj_dir / TREE_FILENAME
+    proj_dir = project_path(args.project_dir)
+    tp = project_path(proj_dir / TREE_FILENAME)
     if tp.is_file() and not args.force:
         print(f"{tp} already exists (pass --force to overwrite).")
         return 0
@@ -80,7 +82,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_add_limitation(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
     tree = load_tree(proj_dir)
     lims = tree.setdefault("limitations", [])
     lid = args.id or f"L{len(lims) + 1:02d}"
@@ -99,7 +101,7 @@ def cmd_add_limitation(args: argparse.Namespace) -> int:
 
 
 def cmd_add_seed(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
     tree = load_tree(proj_dir)
     seeds = tree.setdefault("seed_pool", [])
     sid = args.id or f"seed_{len(seeds) + 1:02d}"
@@ -128,12 +130,15 @@ def cmd_add_seed(args: argparse.Namespace) -> int:
 
 
 def cmd_add_evolved(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
     tree = load_tree(proj_dir)
     ev = tree.setdefault("evolved_pool", [])
     eid = args.id or f"evol_r{args.round}_{len(ev) + 1:02d}"
     if find_item(tree, eid):
         print(f"Error: hypothesis id `{eid}` already exists.", file=sys.stderr)
+        return 1
+    if not 1 <= args.round <= int(tree.get("max_evolution_rounds", 4)):
+        print("Evolution round outside the configured discovery budget.", file=sys.stderr)
         return 1
     tree["current_round"] = max(int(tree.get("current_round") or 0), int(args.round))
     ev.append(
@@ -158,14 +163,14 @@ def cmd_add_evolved(args: argparse.Namespace) -> int:
 
 
 def cmd_verdict(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
     tree = load_tree(proj_dir)
     item = find_item(tree, args.id)
     if item is None:
         print(f"Error: hypothesis `{args.id}` not found in {proj_dir / TREE_FILENAME}", file=sys.stderr)
         return 1
 
-    max_eng = int(tree.get("max_engineer_rounds") or 2)
+    max_eng = int(tree.get("max_engineer_rounds", 2))
     stage = args.stage or item.get("stage") or "subset"
     verdict = args.verdict
 
@@ -204,7 +209,12 @@ def cmd_verdict(args: argparse.Namespace) -> int:
         }
     )
     if args.select_best:
+        if item["status"] != "full_good":
+            print("Only a full-benchmark winner can be selected.", file=sys.stderr)
+            return 1
         tree["selected_best_id"] = item["id"]
+    elif tree.get("selected_best_id") == item["id"] and item["status"] != "full_good":
+        tree["selected_best_id"] = None
 
     save_tree(proj_dir, tree)
     print(
@@ -214,9 +224,8 @@ def cmd_verdict(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_next_wave(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
-    tree = load_tree(proj_dir)
+def select_wave(tree: dict[str, Any], num_evolved: int = 1, num_seed: int = 1) -> dict[str, Any]:
+    """Use the same limits and candidate ordering in the CLI and Antigravity workflow."""
     all_items = (tree.get("seed_pool") or []) + (tree.get("evolved_pool") or [])
 
     full_winners = [x for x in all_items if x.get("status") == "full_good"]
@@ -228,8 +237,7 @@ def cmd_next_wave(args: argparse.Namespace) -> int:
             "full_winners": [x["id"] for x in full_winners],
             "candidates": [],
         }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
+        return payload
 
     # Priority 1: in-flight promotions to full-set or bounded engineer refinements
     in_flight = [x for x in all_items if x.get("status") in ("promoted_full", "engineer_refine")]
@@ -239,23 +247,30 @@ def cmd_next_wave(args: argparse.Namespace) -> int:
     evolved_q = [x for x in (tree.get("evolved_pool") or []) if x.get("status") == "queued"]
     seed_q = [x for x in (tree.get("seed_pool") or []) if x.get("status") == "queued"]
 
-    picked.extend(evolved_q[: args.num_evolved])
-    picked.extend(seed_q[: args.num_seed])
+    picked.extend(evolved_q[:num_evolved])
+    picked.extend(seed_q[:num_seed])
 
+    exhausted = not picked and int(tree.get("current_round", 0)) >= int(tree.get("max_evolution_rounds", 4))
     payload = {
-        "stop_exploration": False,
+        "stop_exploration": exhausted,
+        "reason": "Evolution budget exhausted." if exhausted else "",
         "full_winners_count": len(full_winners),
         "target_full_winners": target_w,
         "queued_evolved_remaining": len(evolved_q),
         "queued_seed_remaining": len(seed_q),
         "candidates": picked,
     }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return payload
+
+
+def cmd_next_wave(args: argparse.Namespace) -> int:
+    tree = load_tree(project_path(args.project_dir))
+    print(json.dumps(select_wave(tree, args.num_evolved, args.num_seed), ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
     tree = load_tree(proj_dir)
     seeds = tree.get("seed_pool") or []
     evols = tree.get("evolved_pool") or []

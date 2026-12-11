@@ -3,11 +3,19 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 HUB_ROOT="$(cd -- "$(dirname -- "${SCRIPT_PATH}")/.." && pwd)"
-AGY_BIN="${AGY_BIN:-$(command -v agy || echo "${HOME}/.local/bin/agy")}"
-if [[ ! -x "${AGY_BIN}" ]] && [[ -x "${HOME}/agy" ]]; then
-  AGY_BIN="${HOME}/agy"
-fi
 PYTHON_BIN="${PYTHON_BIN:-$(command -v /usr/bin/python3 || command -v python3)}"
+
+eval "$(AUTO_RESEARCH_HOME="${HUB_ROOT}" "${PYTHON_BIN}" "${HUB_ROOT}/scripts/ar_config.py" --print-shell-env)"
+
+AGY_LAUNCH_BIN="${AGY_BIN:-${AR_AGY_WRAPPER_BIN}}"
+TMUX_CONF="${HUB_ROOT}/config/tmux.conf"
+TMUX_CMD=("tmux")
+if [[ -n "${AR_TMUX_SOCKET_NAME}" ]]; then
+  TMUX_CMD+=("-L" "${AR_TMUX_SOCKET_NAME}")
+fi
+if [[ -f "${TMUX_CONF}" ]]; then
+  TMUX_CMD+=("-f" "${TMUX_CONF}")
+fi
 
 usage() {
   cat <<EOF
@@ -15,20 +23,24 @@ Usage:
   agy-research [options] [-- <extra agy flags/prompt>]
 
 Defaults:
-  - Hub root: ${HUB_ROOT}
-  - Execution mode: auto (--mode auto)
-  - Reasoning effort: high (--effort high, override with -e xhigh|max)
-  - Cross-node SSH, local/remote GPUs, data disks & network: ENABLED by default
-  - Smart Proxy Selection:
-      1) Automatically prefers 24/7 local Mihomo daemon (127.0.0.1:27890 by default) when online
-      2) Falls back to active \$HTTPS_PROXY or SSH reverse tunnel (127.0.0.1:17899)
-      3) Sets NO_PROXY for localhost & RFC1918 LAN so ls_core RPC and intra-cluster SSH/traffic stay direct
+  - Hub root           : ${HUB_ROOT}
+  - Isolated workspace : ${AR_WORKSPACE_ROOT} (isolated_mode=${AR_ISOLATED_MODE})
+  - Antigravity entry  : ${AGY_LAUNCH_BIN}
+  - Isolated tmux srv  : ${AR_TMUX_SOCKET_NAME:-default}
+  - Execution mode     : auto (--mode auto, --effort high)
+  - Smart Proxy Waterfall:
+      1) 24/7 Isolated Local Mihomo Supervisor (127.0.0.1:${AR_MIHOMO_PROXY_PORT})
+      2) Personal SSH Reverse Tunnel (127.0.0.1:${AR_FALLBACK_TUNNEL_PORT})
+      3) Explicit --proxy / \$HPCUSER_AGY_PROXY / \$HTTPS_PROXY
 
 Options:
   -P, --project <name_or_path>  Open inside ${HUB_ROOT}/projects/<name> (or abs path)
+  -r, --resume <conv_id>        Resume an existing Antigravity conversation ID (auto-restores its original workspace dir)
   -d, --add-dir <dir>           Additional directory to attach to workspace scope (repeatable)
   -e, --effort <level>          Carbon reasoning effort: low|medium|high|xhigh|max (default: high)
-  -t, --tmux [session_name]     Run inside a persistent tmux session (creates or attaches)
+  -t, --tmux [session_name]     Run inside isolated persistent tmux server (${AR_TMUX_SOCKET_NAME:-default})
+  -l, --list                    List active isolated tmux sessions, proxy health, and Slurm jobs
+  --doctor                      Run full isolation, proxy, plugin, and Slurm readiness diagnostics
   --proxy <url>                 Explicitly override HTTP/HTTPS proxy URL
   --sandboxed                   Re-enable strict OS terminal sandbox
   --unsandboxed                 Explicit no-op alias (unsandboxed is already the default)
@@ -47,32 +59,63 @@ except OSError:
 PY
 }
 
-MIHOMO_PORT="$(HUB_ROOT="${HUB_ROOT}" "${PYTHON_BIN}" - <<'PY'
-import os, sys
-sys.path.insert(0, os.path.join(os.environ["HUB_ROOT"], "scripts"))
-from ar_config import load_cluster_config
-cfg, _ = load_cluster_config()
-print(int((cfg.get("local_mihomo") or {}).get("proxy_port") or 27890))
-PY
-)"
+run_list_status() {
+  echo "=== Auto Research Sessions (tmux server: ${AR_TMUX_SOCKET_NAME:-default}) ==="
+  if "${TMUX_CMD[@]}" list-sessions 2>/dev/null; then
+    true
+  else
+    echo "  (no active sessions on tmux socket '${AR_TMUX_SOCKET_NAME:-default}')"
+  fi
+  echo ""
+  echo "=== Proxy Daemon Status ==="
+  AUTO_RESEARCH_HOME="${HUB_ROOT}" "${PYTHON_BIN}" "${HUB_ROOT}/proxy/setup_local_mihomo.py" status --no-probe || true
+  echo ""
+  echo "=== Cluster & Slurm Queue Status ==="
+  AUTO_RESEARCH_HOME="${HUB_ROOT}" "${PYTHON_BIN}" "${HUB_ROOT}/scripts/cluster_ctl.py" status || true
+}
+
+run_doctor() {
+  local doc_proxy="${EXPLICIT_PROXY:-}"
+  if [[ -z "${doc_proxy}" ]] && port_open "${AR_MIHOMO_PROXY_PORT}"; then
+    doc_proxy="http://127.0.0.1:${AR_MIHOMO_PROXY_PORT}"
+  elif [[ -z "${doc_proxy}" ]] && port_open "${AR_FALLBACK_TUNNEL_PORT}"; then
+    doc_proxy="http://127.0.0.1:${AR_FALLBACK_TUNNEL_PORT}"
+  fi
+  echo "=== Auto Research Isolation & Performance Doctor ==="
+  AUTO_RESEARCH_HOME="${HUB_ROOT}" "${PYTHON_BIN}" "${HUB_ROOT}/scripts/ar_config.py" --json
+  echo ""
+  if [[ "$(basename "${AGY_LAUNCH_BIN}")" == *"-agy" ]]; then
+    HPCUSER_AGY_PROXY="${doc_proxy:-${HPCUSER_AGY_PROXY:-}}" "${AGY_LAUNCH_BIN}" --hpcuser-doctor || true
+    echo ""
+  fi
+  run_list_status
+}
 
 TARGET_DIR="${HUB_ROOT}"
+EXPLICIT_PROJECT=0
+RESUME_CID=""
 EFFORT="high"
 USE_TMUX=0
 TMUX_SESSION=""
 SANDBOXED=0
 EXPLICIT_PROXY=""
-ADD_DIRS=("${HUB_ROOT}" "${HOME}")
+ADD_DIRS=("${HUB_ROOT}" "${AR_WORKSPACE_ROOT}")
 EXTRA_ARGS=()
 
-# Attach extra configured workspace directories (e.g. shared NAS mounts) from cluster config
 while IFS= read -r extra_d; do
   if [[ -n "${extra_d}" ]] && [[ -d "${extra_d}" ]]; then
-    ADD_DIRS+=("${extra_d}")
+    already=0
+    for existing in "${ADD_DIRS[@]}"; do
+      if [[ "${existing}" == "${extra_d}" ]]; then
+        already=1
+        break
+      fi
+    done
+    [[ "${already}" -eq 0 ]] && ADD_DIRS+=("${extra_d}")
   fi
-done < <(HUB_ROOT="${HUB_ROOT}" "${PYTHON_BIN}" - <<'PY'
-import os, sys
-sys.path.insert(0, os.path.join(os.environ["HUB_ROOT"], "scripts"))
+done < <(AUTO_RESEARCH_HOME="${HUB_ROOT}" "${PYTHON_BIN}" - <<'PY'
+import sys, os
+sys.path.insert(0, os.path.join(os.environ["AUTO_RESEARCH_HOME"], "scripts"))
 from ar_config import load_cluster_config
 cfg, _ = load_cluster_config()
 for d in cfg.get("extra_workspace_dirs") or []:
@@ -84,11 +127,17 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -P|--project)
       p="${2:?Missing value for --project}"
+      EXPLICIT_PROJECT=1
       if [[ "$p" == /* ]]; then
         TARGET_DIR="$p"
       else
         TARGET_DIR="${HUB_ROOT}/projects/$p"
       fi
+      shift 2
+      ;;
+    -r|--resume|--conversation)
+      RESUME_CID="${2:?Missing conversation ID for --resume}"
+      EXTRA_ARGS+=("--resume" "${RESUME_CID}")
       shift 2
       ;;
     -d|--add-dir)
@@ -105,9 +154,17 @@ while [[ $# -gt 0 ]]; do
         TMUX_SESSION="$2"
         shift 2
       else
-        TMUX_SESSION="agy_$(basename "${TARGET_DIR}")"
+        TMUX_SESSION="ar_$(basename "${TARGET_DIR}")"
         shift 1
       fi
+      ;;
+    -l|--list)
+      run_list_status
+      exit 0
+      ;;
+    --doctor)
+      run_doctor
+      exit 0
       ;;
     --proxy)
       EXPLICIT_PROXY="${2:?Missing URL for --proxy}"
@@ -137,44 +194,101 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# If resuming an existing conversation without explicit -P, auto-detect its original workspace directory
+if [[ -n "${RESUME_CID}" ]] && [[ "${EXPLICIT_PROJECT}" -eq 0 ]]; then
+  DETECTED_WS="$(AR_AGY_HOME="${AR_AGY_HOME}" RESUME_CID="${RESUME_CID}" "${PYTHON_BIN}" - <<'PY'
+import json, os, sqlite3, urllib.parse
+from pathlib import Path
+db = Path(os.environ["AR_AGY_HOME"]) / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+cid = os.environ["RESUME_CID"]
+if db.is_file():
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        row = con.execute("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?", (cid,)).fetchone()
+        if row and row[0]:
+            uris = json.loads(row[0])
+            if uris and uris[0].startswith("file://"):
+                p = urllib.parse.unquote(urllib.parse.urlparse(uris[0]).path)
+                if os.path.isdir(p):
+                    print(p)
+    except Exception:
+        pass
+PY
+)"
+  if [[ -n "${DETECTED_WS}" ]] && [[ -d "${DETECTED_WS}" ]]; then
+    TARGET_DIR="${DETECTED_WS}"
+    echo "[agy-research] Auto-restored original workspace directory for ${RESUME_CID}: ${TARGET_DIR}"
+  fi
+fi
+
+if [[ "${USE_TMUX}" -eq 1 ]] && [[ -z "${TMUX_SESSION}" ]]; then
+  TMUX_SESSION="ar_$(basename "${TARGET_DIR}")"
+fi
+
 if [[ ! -d "${TARGET_DIR}" ]]; then
   echo "Target directory does not exist: ${TARGET_DIR}" >&2
   echo "Tip: initialize it first with: ${HUB_ROOT}/scripts/init_experiment.sh $(basename "${TARGET_DIR}")" >&2
   exit 1
 fi
 
+ensure_local_mihomo_and_watchdog() {
+  if [[ -f "${AR_MIHOMO_DIR}/config.yaml" ]] && [[ ! -f "${AR_MIHOMO_DIR}/.manual_stop" ]]; then
+    if ! port_open "${AR_MIHOMO_PROXY_PORT}"; then
+      AUTO_RESEARCH_HOME="${HUB_ROOT}" "${PYTHON_BIN}" "${HUB_ROOT}/proxy/setup_local_mihomo.py" ensure --quiet || true
+    fi
+    if [[ -n "${AR_TMUX_SOCKET_NAME}" ]]; then
+      if ! "${TMUX_CMD[@]}" has-session -t "ar_proxy_guard" 2>/dev/null; then
+        "${TMUX_CMD[@]}" new-session -d -s "ar_proxy_guard" -c "${HUB_ROOT}" \
+          "${PYTHON_BIN}" "${HUB_ROOT}/proxy/setup_local_mihomo.py" watchdog --interval 600 || true
+      fi
+    fi
+  fi
+}
+
 SELECTED_PROXY=""
+ensure_local_mihomo_and_watchdog
 if [[ -n "${EXPLICIT_PROXY}" ]]; then
   SELECTED_PROXY="${EXPLICIT_PROXY}"
-elif port_open "${MIHOMO_PORT}"; then
-  SELECTED_PROXY="http://127.0.0.1:${MIHOMO_PORT}"
-  echo "[agy-research] Using 24/7 local AI Mihomo proxy: ${SELECTED_PROXY} (SSH-disconnect & laptop-sleep safe)"
-elif port_open 17899; then
-  SELECTED_PROXY="http://127.0.0.1:17899"
-  echo "[agy-research] Warning: Using SSH reverse tunnel ${SELECTED_PROXY} (will drop if client sleeps)." >&2
+elif port_open "${AR_MIHOMO_PROXY_PORT}"; then
+  SELECTED_PROXY="http://127.0.0.1:${AR_MIHOMO_PROXY_PORT}"
+  echo "[agy-research] Using 24/7 isolated local Mihomo proxy: ${SELECTED_PROXY} (SSH-disconnect & laptop-sleep safe)"
+elif port_open "${AR_FALLBACK_TUNNEL_PORT}"; then
+  SELECTED_PROXY="http://127.0.0.1:${AR_FALLBACK_TUNNEL_PORT}"
+  echo "[agy-research] Warning: Using SSH reverse tunnel ${SELECTED_PROXY} (will drop if client disconnects/sleeps)." >&2
   echo "[agy-research] Tip: Run 'python3 ${HUB_ROOT}/proxy/setup_local_mihomo.py setup --prompt-url' once for 24/7 local proxy." >&2
-elif [[ -n "${HTTPS_PROXY:-${https_proxy:-}}" ]]; then
-  SELECTED_PROXY="${HTTPS_PROXY:-${https_proxy}}"
+elif [[ -n "${HPCUSER_AGY_PROXY:-${HTTPS_PROXY:-${https_proxy:-}}}" ]]; then
+  SELECTED_PROXY="${HPCUSER_AGY_PROXY:-${HTTPS_PROXY:-${https_proxy}}}"
 fi
 
 export AUTO_RESEARCH_HOME="${HUB_ROOT}"
-export NO_PROXY="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+export TMPDIR="${AR_ISOLATED_TMP_DIR}"
+export NO_PROXY="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,20.0.0.0/8,99.72.0.0/16"
 export no_proxy="${NO_PROXY}"
 if [[ -n "${SELECTED_PROXY}" ]]; then
+  export HPCUSER_AGY_PROXY="${SELECTED_PROXY}"
+  export HPCUSER_CODEX_PROXY="${SELECTED_PROXY}"
   export http_proxy="${SELECTED_PROXY}"
   export https_proxy="${SELECTED_PROXY}"
   export HTTP_PROXY="${SELECTED_PROXY}"
   export HTTPS_PROXY="${SELECTED_PROXY}"
+  export ws_proxy="${SELECTED_PROXY}"
+  export wss_proxy="${SELECTED_PROXY}"
+  export WS_PROXY="${SELECTED_PROXY}"
+  export WSS_PROXY="${SELECTED_PROXY}"
 fi
 
-CMD=("${AGY_BIN}" "--mode" "auto" "--effort" "${EFFORT}")
+CMD=("${AGY_LAUNCH_BIN}")
+if [[ "$(basename "${AGY_LAUNCH_BIN}")" == *"-agy" ]]; then
+  CMD+=("--hpcuser-cwd" "${TARGET_DIR}")
+fi
+CMD+=("--effort" "${EFFORT}")
 for d in "${ADD_DIRS[@]}"; do
   CMD+=("--add-dir" "$d")
 done
 if [[ "${SANDBOXED}" -eq 1 ]]; then
-  CMD+=("--sandbox")
+  CMD+=("--sandbox" "--settings" '{"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"}')
 else
-  CMD+=("--settings" '{"enableTerminalSandbox":false}')
+  CMD+=("--settings" '{"enableTerminalSandbox":false,"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"}')
 fi
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD+=("${EXTRA_ARGS[@]}")
@@ -182,18 +296,17 @@ fi
 
 cd "${TARGET_DIR}"
 if [[ "${USE_TMUX}" -eq 1 ]]; then
-  if tmux has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+  if "${TMUX_CMD[@]}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
     if [[ -n "${SELECTED_PROXY}" ]]; then
-      tmux set-environment -t "${TMUX_SESSION}" http_proxy "${SELECTED_PROXY}" || true
-      tmux set-environment -t "${TMUX_SESSION}" https_proxy "${SELECTED_PROXY}" || true
-      tmux set-environment -t "${TMUX_SESSION}" HTTP_PROXY "${SELECTED_PROXY}" || true
-      tmux set-environment -t "${TMUX_SESSION}" HTTPS_PROXY "${SELECTED_PROXY}" || true
-      tmux set-environment -t "${TMUX_SESSION}" NO_PROXY "${NO_PROXY}" || true
-      tmux set-environment -t "${TMUX_SESSION}" no_proxy "${NO_PROXY}" || true
+      for var in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ws_proxy wss_proxy WS_PROXY WSS_PROXY HPCUSER_AGY_PROXY HPCUSER_CODEX_PROXY; do
+        "${TMUX_CMD[@]}" set-environment -t "${TMUX_SESSION}" "${var}" "${SELECTED_PROXY}" || true
+      done
+      "${TMUX_CMD[@]}" set-environment -t "${TMUX_SESSION}" NO_PROXY "${NO_PROXY}" || true
+      "${TMUX_CMD[@]}" set-environment -t "${TMUX_SESSION}" no_proxy "${NO_PROXY}" || true
     fi
-    exec tmux attach-session -t "${TMUX_SESSION}"
+    exec "${TMUX_CMD[@]}" attach-session -t "${TMUX_SESSION}"
   else
-    exec tmux new-session -s "${TMUX_SESSION}" -c "${TARGET_DIR}" "${CMD[@]}"
+    exec "${TMUX_CMD[@]}" new-session -s "${TMUX_SESSION}" -c "${TARGET_DIR}" "${CMD[@]}"
   fi
 else
   exec "${CMD[@]}"

@@ -1,75 +1,69 @@
-# Multi-Node GPU Scheduling, Standby Reserve SOP & Cross-Node Storage Reference
+# GPU Scheduling Reference: Shared-Account Slurm + Lustre HPC & Multi-Node SSH
 
-Always verify current node identity first (`hostname`) and use `scripts/cluster_ctl.py` (which reads `config/cluster.local.json`, or falls back to single-node auto-discovery) rather than hand-crafting password SSH commands.
-
----
-
-## 1. Configuring Cluster Topology (`config/cluster.local.json`)
-
-Copy `config/cluster.example.json` to `config/cluster.local.json` (gitignored) to register your SSH nodes (`node1..nodeN`), candidate local data disks (`/mnt/data*`), optional shared NAS paths (`production_root`, `frozen_readonly_paths`), and optional standby GPU daemon (`gpu_auto_reserve`).
+Always run `python3 "$AUTO_RESEARCH_HOME/scripts/cluster_ctl.py" status` first to inspect the active `scheduler_mode` (`slurm` vs `ssh`), storage layout, and queue ownership.
 
 ---
 
-## 2. Standby GPU Claim & Return SOP (`RESERVED_BY_US`)
+## 1. Mode A: Shared-Account Slurm + Lustre HPC (`login01` + `an*` Compute Nodes)
 
-When a node runs a 1-second standby GPU reservation daemon (`gpu_auto_reserve` in `cluster.local.json`), idle GPUs are held in `reserved_by_us` (~23.8 GiB / 100% util in raw `nvidia-smi`). Follow this 4-step SOP strictly:
+### Physical & Isolation Architecture
+1. **Control vs. Compute Split**:
+   - **Login Node (`login01`)**: CPU-only orchestrator with WAN proxy (`127.0.0.1:28432` 24/7 Mihomo supervisor or `127.0.0.1:18432` SSH tunnel). Runs `agy-research` (inside isolated `tmux -L hpcuser_ar`) and `codex_astra_mcp.py` (using node-local `/var/tmp` SQLite).
+   - **GPU Compute Nodes (`gpu08` in `temp`, `selected nodes` in `ai`, 8× A800-80GB)**: Air-gapped (no internet access), scheduled via Slurm, and protected by `pam_slurm_adopt` (direct SSH works **only** while you have a `RUNNING` job on that node).
+2. **Storage Hierarchy & Lustre IOPS Rules**:
+   - **Shared Lustre (`/DEMOFS/sharedpool/.../hpcuser`)**: Mounted identically on `login01` and all `an*` nodes — **zero `rsync` needed**! Store code, pre-downloaded `$HF_HOME` models, datasets, logs, and `.pt`/`.safetensors` checkpoints here.
+   - **Compute-Node RAM-Disk (`/dev/shm`, 504 GiB)**: `cluster_ctl.py slurm-submit` automatically creates `/dev/shm/<owner>_${SLURM_JOB_ID}` (`0700`) with an `EXIT` trap cleanup for `TMPDIR`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, and `CUDA_CACHE_PATH`. **Never** write checkpoints or large temp files to compute-node `/tmp` or `/var/tmp` (`32G` shared loop disk!).
+3. **Shared-UID Multi-Tenant Safety**:
+   - Multiple researchers share the same Linux UID (`labacct7`). `cluster_ctl.py status` separates **OUR jobs** (`hpcuser_*` / `WorkDir` under `hpcuser`) from **OTHER labmates' jobs**.
+   - **Never** run `scancel -u`, `pkill -u`, or `killall`. Always cancel via `cluster_ctl.py slurm-cancel --job-id <ID>`.
 
-1. **Inspect ownership first**:
-   ```bash
-   python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/cluster_ctl.py" status
-   ```
-   Confirm target `<ID>` is marked `IDLE` or `RESERVED_BY_US`. **Never touch GPUs marked `EXCLUDED_IN_USE` (active production or parallel sessions).**
-2. **Atomically release & exempt before launching** (mandatory for `RESERVED_BY_US`; never use `stop` or `kill` and never omit `--gpus`):
-   ```bash
-   <control.sh> release --gpus <ID>
-   ```
-   Keep `<ID>` exempted throughout all rounds of a multi-experiment Auto Research loop (do **not** toggle `watch` between iterations).
-3. **Bind physical GPU IDs explicitly**:
-   - Direct local command: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<ID>`
-   - Via `cluster_ctl.py`: `--node <node> --gpus <ID>` (automatically exports both variables and fails fast if `<ID>` is still held in `reserved_by_us`).
-4. **Return GPU only when ALL experiment rounds finish**:
-   ```bash
-   <control.sh> watch --gpus <ID>
-   ```
-   (**Never** run `control.sh watch --all` or `control.sh stop`!)
+### Dual Slurm clusters on login01
 
----
+Read `$AUTO_RESEARCH_HOME/../docs/SINGLE_ACCOUNT_DUAL_SLURM_GUIDE.md` and the current allocation limits in the standing orders. Include the cluster with each job ID.
 
-## 3. Standard Cross-Node GPU Workflow (`cluster_ctl.py`)
+- The following examples use DemoCluster-A. Always request `--exclusive` and omit `--gres` and `-G`. Keep job names on `temp/gpu08` neutral, without `hpcuser`. Preserve active reservations according to the standing orders.
+- For DemoCluster-I, wrap every command in `(source /usr/local/slurm.secondary/env.sh && ...)`. Use `ai` with `--gres=gpu:a800:<N>`. For a partial allocation omit `--exclusive` and `--gpus` so cgroups control the GPU mapping.
 
+### Standard Slurm Workflow
 ```bash
-HUB="${AUTO_RESEARCH_HOME:-$HOME/auto_research}"
+HUB="${AUTO_RESEARCH_HOME}"
 
-# 1. Probe live GPUs & disk/inode availability across all configured nodes
+# 1. Inspect partitions, OUR queued/running jobs, and live GPUs on allocated nodes
 python3 "$HUB/scripts/cluster_ctl.py" status
-python3 "$HUB/scripts/cluster_ctl.py" recommend-gpus --count 1 --min-free-gb 50
+python3 "$HUB/scripts/cluster_ctl.py" recommend-gpus
 
-# 2. Check target node Python/venv & sync lightweight experiment code (excluding heavy runs/ & data/)
-python3 "$HUB/scripts/cluster_ctl.py" exec --node node3 \
-  --cmd 'which python3; ls -d ~/.venv* /usr/local/anaconda3/bin/python3 2>/dev/null || true'
+# 2. Submit isolated Slurm job (auto-injects HF_HUB_OFFLINE=1 + /dev/shm scratch + USR1@300)
+python3 "$HUB/scripts/cluster_ctl.py" slurm-submit \
+  --name exp01_mvp \
+  --partition temp \
+  --workdir "$HUB/projects/my_exp" \
+  --time 01:55:00 \
+  --exclusive \
+  --cmd 'python3 src/train.py --config configs/exp01.yaml --resume-if-exists runs/exp01/last.ckpt'
 
-python3 "$HUB/scripts/cluster_ctl.py" sync \
-  --src "$HUB/projects/my_exp/" \
-  --dst "node3:/mnt/data/$USER/auto_research_runs/my_exp/" \
-  --exclude runs --exclude data --exclude .git
+# 3. Chain a continuation slot automatically for >2h runs on `temp` (`gpu08`)
+python3 "$HUB/scripts/cluster_ctl.py" slurm-submit \
+  --name exp01_mvp_cont \
+  --partition temp \
+  --workdir "$HUB/projects/my_exp" \
+  --time 01:55:00 \
+  --exclusive \
+  --dependency afterany:<FIRST_JOB_ID> \
+  --cmd 'python3 src/train.py --config configs/exp01.yaml --resume-if-exists runs/exp01/last.ckpt'
 
-# 3. Launch detached GPU job & monitor via `schedule` + `check-job` (no sleep loops!)
-python3 "$HUB/scripts/cluster_ctl.py" launch-bg \
-  --node node3 --gpus 0 \
-  --workdir "/mnt/data/$USER/auto_research_runs/my_exp" \
-  --log "/mnt/data/$USER/auto_research_runs/my_exp/runs/exp01/train.log" \
-  --pid-file "/mnt/data/$USER/auto_research_runs/my_exp/runs/exp01/train.pid" \
-  --cmd 'python3 src/train.py --config configs/exp01.yaml'
+# 4. Monitor asynchronously (pair with Antigravity `schedule` timer — never `sleep`!)
+python3 "$HUB/scripts/cluster_ctl.py" slurm-check \
+  --job-id <JOB_ID> --workdir "$HUB/projects/my_exp" --probe-gpus --tail 50
 
-python3 "$HUB/scripts/cluster_ctl.py" check-job \
-  --node node3 --pid <PID> \
-  --log "/mnt/data/$USER/auto_research_runs/my_exp/runs/exp01/train.log" --tail 50
+# 5. Safe ownership-verified cancellation (if early-stopped or superseded)
+python3 "$HUB/scripts/cluster_ctl.py" slurm-cancel --job-id <CONT_JOB_ID>
 ```
 
 ---
 
-## 4. Storage & Data Transfer Strategy
+## 2. Mode B: Direct Multi-Node SSH & Standby GPU Reserve (`scheduler_mode = "ssh"`)
 
-1. **Shared NAS**: Read shared dataset manifests directly where mounted; never mutate paths listed in `frozen_readonly_paths`; avoid high-IOPS temporary checkpoint writes on NAS.
-2. **Node-Local High-Speed Data Disks (`/mnt/data*`)**: Store features, caches, and training checkpoints under `<local_data_disk>/$USER/<exp_name>/` after verifying `avail_gb` and `inode_pct` via `cluster_ctl.py status`.
-3. **Pulling Metrics & Winning Checkpoints Back (`cluster_ctl.py sync`)**: Verify integrity before removing temporary replicas; never delete a unique copy first.
+When `config/cluster.local.json` configures SSH GPU hosts (`node1..nodeN` with node-local `/mnt/data*`):
+1. Probe GPUs & disk space: `python3 "$HUB/scripts/cluster_ctl.py" status`
+2. If `gpu_auto_reserve` (`RESERVED_BY_US`) is enabled, atomically acquire `<ID>` (`control.sh release --gpus <ID>`) before launching and return via `control.sh watch --gpus <ID>` only after all rounds finish (**never** touch `EXCLUDED_IN_USE` or run `watch --all`).
+3. Sync code via `cluster_ctl.py sync`, launch via `cluster_ctl.py launch-bg --node <n> --gpus <ID>`, and monitor via `schedule` + `cluster_ctl.py check-job`.

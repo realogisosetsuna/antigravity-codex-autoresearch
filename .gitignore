@@ -1,4 +1,5 @@
 # Private / runtime directories (never publish to Git)
+/.runtime/
 /projects/*
 !/projects/.gitkeep
 /logs/*
@@ -23,3 +24,21 @@ agent.md
 *.key
 .env
 .env.*
+
+# Site-specific overrides, generated reports and credential containers
+/config/*.local.*
+/config/private/
+/.local/
+/.envrc
+/.ssh/
+/.isolated-agy/
+/.isolated-codex/
+/.codex/
+/.gemini/
+/runs/
+*.p12
+*.pfx
+*.jks
+*.sqlite*
+*.log
+*.bak

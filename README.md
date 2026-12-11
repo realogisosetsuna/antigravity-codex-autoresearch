@@ -1,6 +1,12 @@
-# Antigravity × Codex Auto Research Hub (`v2.0` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub v2.0.1
 
-一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
+> **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
+>
+> 公开分支中的账号、路径、节点、端口、网关和 DNS 均为示例。请按本站环境配置 `config/cluster.local.json`、个人 CLI 包装器与独立 HOME。部署前确认隔离模式已启用。真实配置、凭据、代理订阅、日志、实验和本地 Git 发布设置均不随仓库分发。下文有关节点测量和配额的说明仅供部署参考。
+
+一套同时适配**多人共享账号 HPC 超算集群（Slurm + Lustre + 隔离 Wrapper）**与**单人/多机直连 Linux GPU 集群**的 **双 CLI 异构智能体长程自治科研框架（Auto Research）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖本地 **Stdio MCP** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、独立审稿与疑难卡点破局专家。
+
+> 当前节点（`login01` + `an*` 离线 A800 集群 + `labacct7` 多人共享账号 + Lustre `/DEMOFS`）的详细架构改造与性能分析见：[`docs/SHARED_NODE_ARCHITECTURE.md`](docs/SHARED_NODE_ARCHITECTURE.md)。
 
 ---
 
@@ -8,151 +14,97 @@
 
 ```mermaid
 flowchart LR
-    U["用户调研 / 计划 Markdown"] --> L["agy-research (tmux + 24/7 Sticky-JP Mihomo)"]
-    L --> C["Gemini 4 Carbon (Antigravity 主控)"]
-    C <-->|"多线程 Stdio MCP (60m 超时 + astra_wait)"| M["codex_astra_mcp.py"]
+    U["用户调研 / 计划 Markdown"] --> L["agy-research (独立 tmux -L hpcuser_ar + 24/7 Mihomo)"]
+    L --> C["Gemini 4 Carbon (hpcuser-agy 隔离主控)"]
+    C <-->|"Stdio MCP (JSON-RPC 2.0, 3600s + astra_wait)"| M["codex_astra_mcp.py (多线程流式 + 本地 ext4 SQLite + 原生 Rust codex)"]
     M -->|"read-only / --worktree"| A["GPT-6.3-Astra (ultra)"]
-    C -->|"评测防篡改锁 + 安全闸门"| G["pre_tool_guard.py + EVAL_PROTOCOL.lock.json"]
-    C -->|"双池进化 -> 归因消融 -> 实验型 Rebuttal"| W["Workflows (Evolution / Ablation Critic / Peer Review)"]
-    C -->|"四维 CoE 终审门禁"| S["stop_goal_gate.py + integrity_audit.py"]
-    C -->|"零回显跨节点调度"| K["cluster_ctl.py (node1..nodeN / NAS / Priority Broker)"]
-    C <--> B["共享科研记忆总线 (PLAN / GOAL / HYPOTHESIS_TREE / EXPERIMENTS.tsv / CANONICAL_STORYLINE)"]
+    C -->|"PreToolUse 多租户/越界护栏"| G["pre_tool_guard.py"]
+    C -->|"双池探索、归因消融、模拟审稿"| W["ScientistTwo workflows"]
+    C -->|"Stop 质量门禁"| S["stop_goal_gate.py"]
+    C -->|"Slurm 归属安全调度 + 活跃节点 GPU 探针"| K["cluster_ctl.py (Slurm / SSH / Lustre + /dev/shm)"]
+    C <--> B["共享 Lustre 实验记忆总线 (RESEARCH_PLAN / GOAL / HYPOTHESIS_TREE / EXPERIMENTS.tsv / CANONICAL_STORYLINE)"]
     A <--> B
 ```
 
 ### 核心特性
-1. **异构双旗舰单写者协同（Carbon × Astra `ultra`）**
-   - `codex_astra_mcp.py` 以纯 Python 3.10+ 标准库多线程架构实现（零第三方 pip 依赖，默认配置 `timeoutSeconds: 3600` 消除 Antigravity 默认 `3m0s` 超时截断，并内置 `ultra >= 1800s` 防误杀下限与实时 JSONL 进度流），运行在宿主机 `ls_core` 下，向 Carbon 暴露 5 个原生工具：
-     - `astra_consult`：严格 `read-only` 沙盒下的实验方案审阅、数学推导验算与 NaN/不收敛根因诊断，返回 `thread_id`（支持长时同步等待或 `background=true` 异步投递）；
-     - `astra_code`：默认启用 `--worktree` 在独立 Git worktree 中编写复杂核心模块与单元测试（自动开启受控网络，避免与主工作树发生双写冲突）；
-     - `astra_resume`：基于 `thread_id` 进行多轮连续技术辩论与迭代调优；
-     - `astra_review`：启动耗时多卡或跨节点训练前的独立第三方 Code Review（专查数据泄漏、评估口径错误、广播/DDP 隐患与路径越界）；
-     - `astra_wait`：轮询查看后台 Astra 任务实时 JSONL 进度、等待完成或一键无损取回最近一次（`"latest"`）已完成的深度分析结果。
-2. **两道确定性生命周期护栏（`hooks.json`）**
-   - `PreToolUse`（`pre_tool_guard.py`）：硬拦截删除根目录/冻结只读原料盘、拦截终端回显凭据/代理订阅配置、拦截 `codex` 以 `danger-full-access` 裸奔、保护后台自动占卡守护进程红线；常规科研命令显式返回 `allow` 实现无人值守零卡顿。
-   - `Stop`（`stop_goal_gate.py`）：读取课题 `RESEARCH_GOAL.json` 中的最小实验轮数（`min_experiments`）与必交产物清单，未达标时自动将 Agent 拉回科学实验闭环（遵守 `continuationActive` 防死循环锁）。
-3. **跨节点零回显 GPU 与存储控制器（`scripts/cluster_ctl.py`）**
-   - 单机开箱即用（自动探测本机 GPU 与磁盘），配置 `config/cluster.local.json` 后支持多节点并发巡检（`status`）、智能选卡（`recommend-gpus`）、识别备用占卡服务（`RESERVED_BY_US` vs `EXCLUDED_IN_USE`）、后台脱离终端拉起训练（`launch-bg`，自动注入 `CUDA_DEVICE_ORDER=PCI_BUS_ID`）、状态与日志巡检（`check-job`）以及 `rsync` 传数（`sync`）。
-4. **24/7 脱离客户端休眠的常驻守护（`tmux` + `proxy/setup_local_mihomo.py`）**
-   - 一键部署用户级 `systemd` 常驻 `mihomo`（Clash Meta）代理服务（默认 `127.0.0.1:27890`，自动同步订阅源专属 `nameserver-policy` 自定义 DNS，纯单区锁定低倍率**日本 `1x` 专线出口**，采用 `300ms` 迟滞容差 + `30min` 低频检测并关闭全节点后台轮询，同时注入内网 `NO_PROXY`），彻底摆脱笔记本 SSH `-R` 反向代理休眠断流与出口频繁跳变问题。
-5. **ScientistTwo 增强型科学探索、归因消融与顶会论文闭环（`v2.0` 新增）**
-   - **双保真双池探索引擎（`scripts/hypothesis_ctl.py` + `workflows/evolutionary_discovery_wave.py`）**：先诊断基线本质缺陷并按联网新颖度构建种子队列 $\mathcal{H}_0$，每轮配对 `1 个成败轨迹演化解 + 1 个高新颖度新种子` 在快筛子集（`subset`）上做有界三态验证（`Good` 晋升全量、`Engineer` 最多 2 轮调优、超限自动剪枝 `Bad`）。
-   - **强制归因消融与奥卡姆剃刀瘦身（`workflows/ablation_attribution_critic.py` + `CANONICAL_STORYLINE.md`）**：由 Astra `ultra` 对全量胜出方案执行单变量消融审判，砍除零增益冗余补丁，并将阴性消融与反直觉权衡沉淀为一等科学洞见。
-   - **跨家族实验型审稿-Rebuttal 与四维 CoE 完整性审计（`paper-orchestra` Skill + `workflows/peer_review_rebuttal_loop.py` + `scripts/integrity_audit.py`）**：双盲交叉审稿（Astra `ultra` + 独立 Carbon 评审员），以真实补充实验回应审稿质疑（上限 2 轮防过拟合），完结前强制校验 **I1 分数溯源复现、I2 `EVAL_PROTOCOL.lock.json` 评测锁、I3 联网 BibTeX/arXiv 零幻觉引用、I4 公式-代码逐行对齐**。
-   - **在跑 v1 项目零中断无损适配（`scripts/migrate_project_v2.py`）**：原生兼容 10 列 v1 `EXPERIMENTS.tsv` 与旧版 `RESEARCH_GOAL.json`，支持一键为收尾期课题生成 `HYPOTHESIS_TREE.json` 与 `CANONICAL_STORYLINE.md` 收敛骨架而不干扰正在运行的 `tmux` 会话。
+1. **共享账号零泄漏全链路隔离（Shared-UID Zero-Leakage Isolation）**
+   - `scripts/ar_config.py` 自动识别 `hpcuser` 隔离工作区：即使从共享登录 Shell（`$HOME=/HOME/labgroup/labacct7`）直接运行 `./install.sh` 或 `agy-research`，所有启动器软链、插件配置、缓存、日志与代理状态均 100% 限制在 `/DEMOFS/sharedpool/labgroup/labacct6/hpcuser` 内，**零触碰共享 `$HOME`**。
+   - `agy-research` 默认通过 `hpcuser-agy` 启动并使用独立 `tmux -L hpcuser_ar -f config/tmux.conf` 服务实例，与同 UID 其他成员共享的默认 `tmux` 完全隔离。
+2. **Lustre 极速无锁 Carbon × Astra (`ultra`) 协同（`mcp/codex_astra_mcp.py`）**
+   - 直接定位并缓存原生静态 Rust `codex` 二进制至节点本地 ext4（`/var/tmp/hpcuser-ar-...`），绕开 Lustre 上 `4.3s` 的 Node.js ESM 包装开销（启动降至 `<20ms`）；
+   - 通过 `--no-daemon` 与独立本地 `sqlite_home` 彻底消除 Lustre SQLite `SIGBUS` 及交互式 `221 MB` 历史库快照阻塞（省去每次调用 `40–60s` 额外等待），同时复用 `hpcuser/.codex/auth.json` 保持 OAuth 刷新一致；
+   - 暴露 `astra_consult`（只读审阅/数学核验）、`astra_code`（默认 `--worktree` 隔离实现）、`astra_resume`（多轮连续推演）、`astra_review`（长训前独立代码/数据泄漏审计）与 **`astra_wait`**（长时推理异步轮询与超时无损恢复）：插件层显式声明 `timeoutSeconds: 3600`（打破客户端默认 `3m0s` 截断），服务端采用多线程流式 JSONL 执行器、按推理强度强制超时下限（`ultra >= 1800s`、默认 `2400s`）、每 15s 发送 `notifications/progress` 心跳，并支持 `background=true` 非阻塞启动 + `astra_wait(job_id="<job_id>")` 按任务 ID 拉取状态或完整结果。
+3. **两道多租户确定性生命周期护栏（`hooks.json`）**
+   - `PreToolUse`（`pre_tool_guard.py`）：硬拦截越出 `hpcuser` 工作区的写/删操作、硬拦截同 UID 误伤命令（`scancel -u`、`pkill -u`、`killall`、未隔离 `tmux kill-server`、共享 `systemctl --user`）、保护 OAuth/代理订阅密钥不回显、拦截 `codex danger-full-access`，同时支持配置放行归属本工作区的非交互 `sbatch`。
+   - `Stop`（`stop_goal_gate.py`）：按课题的 `RESEARCH_GOAL.json` 检查实验进度、必交产物和启用的质量门禁。
+4. **Slurm 离线计算节点 + Lustre/`/dev/shm` 高性能控制器（`scripts/cluster_ctl.py`）**
+   - 原生支持 **Slurm 模式**（`status` 自动区分 `hpcuser` 作业与同账号他人作业，并对已分配 RUNNING 节点自动 SSH 探测实时 `A800` 显存/利用率；`slurm-submit` 自动注入 `HF_HUB_OFFLINE=1` 与 `/dev/shm/hpcuser_${SLURM_JOB_ID}` 504GiB 内存盘缓存清理、支持 `gpu08` 2 小时 `--dependency=afterany` 自动续跑链；`slurm-cancel` 强制校验归属防止误杀同门作业）以及 **直连多节点 SSH 模式**。
+5. **不依赖 `systemd --user` 与笔记本 SSH 隧道的 24/7 本地代理（`proxy/setup_local_mihomo.py`）**
+   - 采用 `setsid` + `flock` 自愈用户态守护进程（规避共享账号 `Linger=no` 与 `systemd --user` 泄漏），默认监听独立端口 `127.0.0.1:28432`（纯单区锁定低倍率**日本 `1x` 专线出口**，`300ms` 迟滞容差 + `30min` 低频检测），自动提取订阅源私有 `hosts:` 与 `dns.nameserver-policy:`（在 `login01` 自动挂载 `#HPC-GATEWAY` 代理链并内置 15 分钟周期 `sync-dns` 热同步），未启动时自动回退至个人隧道 `127.0.0.1:18432`。
 
 ---
 
-## 目录结构
+## 在共享节点使用 Astra 6.3
 
+本地版本基于上游 [ScientistTwo 更新 46426dc](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/commit/46426dc) 和 [Astra 更新 c519b4e](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/commit/c519b4e)。`astra` MCP 的四个任务入口均显式传递模型和推理档位，包括 `astra_resume` 接续已有线程。默认值为 `gpt-6.3-astra` 和 `ultra`。可用 MCP 进程环境变量 `ASTRA_MODEL` 和 `ASTRA_REASONING_EFFORT` 覆盖。
+
+- 通常保留 `ultra`。普通任务默认 2400 秒，上限 3600 秒。需要并行处理时设置 `background=true`。
+- 对有明确停止条件、预算和验收命令的多步工作，可以指定 `reasoning_effort="persistent"`。它立即返回任务 ID，默认和最长运行时间均为 7200 秒，最短可设 30 秒。
+- 保持 MCP 进程运行，保存每个 `job_id` 并使用 `astra_wait(job_id="<job_id>", wait_sec=600)`。单次等待最多 3540 秒。并发时 `latest` 可能指向另一任务。取消或超时后的部分输出不能作为通过证据。
+- 升级时用 `bash scripts/sync_plugin.sh` 同步隔离安装。已打开的会话先取回后台结果，空闲后在 Antigravity 的 `/mcp` 中重载服务。若仍显示旧注册名，可在新会话加载 `astra`。重新连接同一 tmux 会话不会自动重载 Python 进程。
+
+## ScientistTwo 课题流程
+
+1. 从仓库根目录运行 `bash scripts/init_experiment.sh <topic> "<目标>"`。新项目保留 Slurm 目录，另有 `paper/`、13 列实验台账、假设树和归因记录。把目标、会话 ID 和验收条件写入 `RESEARCH_GOAL.json`。
+2. 复现子集及全量基线后，用 `scripts/lock_eval_protocol.py lock` 记录评测代码和划分清单的 SHA-256。PreToolUse 保护已锁文件，`verify` 可复核哈希。
+3. 用 `scripts/hypothesis_ctl.py` 管理假设。每轮从成功与失败记录演化一个候选，搭配一个高新颖度种子。子集通过后晋级全量，允许两轮工程修正，第三次请求修正时淘汰。通过 `scripts/log_experiment.py` 写入阶段、父假设和轮次。
+4. 用 Antigravity 的 `run_workflow` 调用 `workflows/evolutionary_discovery_wave.py`、`ablation_attribution_critic.py` 和 `peer_review_rebuttal_loop.py`。传入绝对路径 `project_dir`。对全量胜出方案执行单因素消融，将负面结果写入 `CANONICAL_STORYLINE.md`。按 [paper-orchestra](plugins/auto-research/skills/paper-orchestra/SKILL.md) 进行最多两轮跨模型模拟评审，用补充实验回应实证问题。
+5. 运行 `scripts/integrity_audit.py` 检查实验分数来源、评测协议、论文引用和公式到实现的映射。可选 `--repro-cmd`、`--require-eval-lock`、`--require-alignment-file` 和登录节点上的 `--online`。检查报告中的警告，尤其是未能联网核实的引用。
+
+### 正在运行的 v1 课题
+
+先运行 `python3 scripts/migrate_project_v2.py --project-dir "$project_dir" --dry-run` 核对阶段推断。去掉 `--dry-run` 只补齐缺失的假设树和归因文档，保留原目标及 10 列台账。仍有写入进程时保留 10 列格式。只有显式加 `--upgrade-tsv` 才备份并升级为 13 列。
+
+与上游一致，默认按项目选择门禁。对有目标文件的课题，可用 `--enable-gates eval_lock,ablation,peer_review,integrity_audit` 选择检查项。设置 `min_full_good_experiments` 可要求全量胜出数。对已激活的目标，提前声明 `completed=true` 无法跳过启用的门禁。详见 [课题操作说明](plugins/auto-research/skills/auto-research/SKILL.md)。
+
+---
+
+## 在当前节点（`login01`）快速启用与日常使用
+
+### 1. 一键安装与全链路自检（已完成初始化，可随时幂等重跑）
+```bash
+cd /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch
+bash ./install.sh
+```
+
+### 2. 配置 24/7 脱离笔记本 SSH 反向隧道的本机常驻代理（推荐）
+`mihomo` 二进制已自动私有化安装至 `/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/bin/mihomo`，只需在终端输入一次订阅链接或导入 YAML（配置保存在 `hpcuser/.isolated-agy/mihomo/config.yaml`，权限 `0600`）：
+```bash
+# 方式 A：隐藏输入 Clash 订阅 URL（不回显、不留 bash_history）
+python3 /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch/proxy/setup_local_mihomo.py setup --prompt-url
+
+# 方式 B：导入已有 Clash YAML 文件
+python3 /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch/proxy/setup_local_mihomo.py setup --import-yaml /path/to/clash.yaml
+
+# 查看常驻守护进程与 AI 端点连通性（或手动触发订阅私有 DNS 热同步）
+python3 /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch/proxy/setup_local_mihomo.py status
+python3 /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch/proxy/setup_local_mihomo.py sync-dns
+```
+
+### 3. 启动后台持久自治科研会话（独立 `tmux -L hpcuser_ar`）
+```bash
+# 启动或重连名为 ar_demo_study 的持久会话（脱离默认 tmux，按 Ctrl+B 松开再按 D 退回后台）
+/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/bin/agy-research -t ar_demo_study
+
+# 一键体检隔离环境、活跃会话、代理状态与个人 Slurm 队列
+/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/bin/agy-research --doctor
+```
+
+### 4. 在会话中投递研究计划启动闭环（示例：接手 `example_research_plans` 交接文档）
 ```text
-auto_research/
-├── install.sh                               # 跨节点一键初始化、模板渲染、插件安装与全链路自检脚本
-├── bin/
-│   └── agy-research                         # 启动入口（默认 --mode auto、免沙盒跨节点调度、智能探测本机 27890 代理、支持 -t tmux）
-├── config/
-│   ├── cluster.example.json                 # 集群节点、共享存储与自动占卡配置模板（复制为 cluster.local.json 生效）
-│   └── cluster.local.json                   # [Git 忽略] 本机/本集群私有拓扑配置
-├── mcp/
-│   └── codex_astra_mcp.py                   # 零依赖 Stdio MCP Server（默认 gpt-6.3-astra + ultra）
-├── hooks/
-│   ├── pre_tool_guard.py                    # PreToolUse 确定性安全闸门
-│   └── stop_goal_gate.py                    # Stop 目标完成度门禁（支持课题内与父目录会话自动发现）
-├── proxy/
-│   └── setup_local_mihomo.py                # 本机 24/7 常驻 Mihomo (Clash Meta) 一键部署与连通性体检工具
-├── plugins/
-│   └── auto-research/                       # 原生 Antigravity 插件包（含 MCP 模板、Hooks 模板、常驻规则与 2 个协同 Skills）
-├── scripts/
-│   ├── ar_config.py                         # 可重定位路径与集群配置加载器
-│   ├── cluster_ctl.py                       # 多节点/单节点 GPU 巡检、后台任务投递与 rsync 同步工具
-│   ├── init_experiment.sh                   # 一键初始化带 Git 首提交 + 数据盘软链 + 共享记忆总线的课题仓库
-│   ├── log_experiment.py                    # 规范化写入/查看 EXPERIMENTS.tsv 实验台账
-│   ├── sync_plugin.sh                       # 渲染本机绝对路径并校验、安装、启用 auto-research 插件
-│   └── self_check.py                        # 端到端回归自检套件
-├── templates/                               # 共享实验记忆总线模板（RESEARCH_PLAN.md / RESEARCH_GOAL.json / EXPERIMENTS.tsv / BLOCKERS.md）
-├── workflows/
-│   └── dual_hypothesis_tournament.py        # Antigravity run_workflow 脚本：并行设计多条实验假设 + Astra Ultra 交叉评审
-├── codex_profiles/                          # Codex 安全分层配置（astra-ro.toml / astra-code.toml）
-├── logs/                                    # [Git 忽略] Astra 调用审计记录与 Hook 日志
-└── projects/                                # [Git 忽略] 具体科研子课题实验仓库目录
+/plan 请阅读 /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/example_research_plans/Example_AutoResearch_Handoff.md，
+在 projects/ 下初始化新课题 demo_study，将交接文档归档至 docs/ 并提炼 RESEARCH_PLAN.md，
+在登录节点检查所需权重与环境缓存，运行 cluster_ctl.py status 查看 Slurm 队列与 gpu08 状态，
+调用 astra_consult (ultra) 联合审查 MVP 实验与数据防泄漏方案后给出执行计划。
 ```
-
----
-
-## 在任意新节点快速部署复用（3 步到位）
-
-### 前置条件
-目标 Linux 节点已安装 Python 3.10+、`git`、`tmux`，以及：
-- **Antigravity CLI (`agy`)**：`curl -fsSL https://antigravity.google/cli/install.sh | bash`（首次运行 `agy` 完成登录，建议在 `/model` 中切换为 `Gemini 4 Carbon`）
-- **OpenAI Codex CLI (`codex` 0.177.1 或更新版本)**：安装后执行 `codex login` 完成认证
-
-### 第 1 步：拉取仓库并执行一键安装
-无论目标节点主目录在 `/home/<user>` 还是 `/mnt/workspace/<user>`，克隆到任意位置后直接运行 `./install.sh`：
-
-```bash
-git clone https://github.com/realogisosetsuna/antigravity-codex-autoresearch.git ~/auto_research
-cd ~/auto_research
-./install.sh
-```
-`./install.sh` 会自动完成：
-- 按当前节点的真实路径渲染插件的 `mcp_config.json` 与 `hooks.json`；
-- 将 `agy-research` 软链至 `~/.local/bin/agy-research`（确保 `~/.local/bin` 在 `PATH` 中），将安全配置软链至 `~/.codex/astra-{ro,code}.config.toml`；
-- 执行 `agy plugin validate --strict`、`agy plugin install`、`agy plugin enable auto-research`；
-- 运行 `scripts/self_check.py` 跑通全部本地协议与安全断言。
-
-### 第 2 步（可选）：配置本机 24/7 独立代理（脱离笔记本 SSH 反向隧道）
-若节点访问 Google / OpenAI 需要代理且已放置 `~/.local/bin/mihomo`：
-```bash
-# 隐藏输入订阅地址（不留命令历史，配置自动设为 0600 权限并注册 systemd 常驻服务）
-python3 ~/auto_research/proxy/setup_local_mihomo.py setup --prompt-url
-python3 ~/auto_research/proxy/setup_local_mihomo.py status
-```
-
-### 第 3 步（可选）：配置多节点集群拓扑
-若仅在当前单机跑实验无需配置（`cluster_ctl.py` 会自动探测本机 GPU 与磁盘）；若需跨节点调度 GPU：
-```bash
-cp ~/auto_research/config/cluster.example.json ~/auto_research/config/cluster.local.json
-# 按实际节点 IP、本地数据盘与只读保护目录修改 cluster.local.json（该文件已被 Git 忽略，不会误提交）
-python3 ~/auto_research/scripts/cluster_ctl.py status
-```
-
----
-
-## 日常使用指南
-
-### Astra 模型与档位
-
-默认使用 `gpt-6.3-astra` 和 `ultra`。MCP 显式传递模型与档位，个人 Codex 默认值不影响此选择。直接使用 `codex -p astra-ro` 或 `codex -p astra-code` 时读取对应的独立配置。可通过 MCP 进程环境变量 `ASTRA_MODEL` 和 `ASTRA_REASONING_EFFORT` 覆盖默认值。
-
-- **疑难诊断、结果分析、归因和独立复审**使用 `ultra`。使用 `astra_resume` 续接旧线程时，新一轮也显式指定 6.3 和所选档位。
-- **可独立验收的多步任务**可显式传 `reasoning_effort="persistent"`，例如复现一个失败的 CPU 用例、修复并跑指定回归。写清尝试次数、预算和停止条件。此档自动后台运行，`timeout_sec` 默认及上限为 7200 秒，可缩短至 30 秒。普通档默认 2400 秒，上限 3600 秒。
-- **等待和恢复**时保持 MCP 进程存活，保存返回的具体 `job_id`，通过 `astra_wait(job_id="<job_id>", wait_sec=600)` 取回结果。单次等待最多 3540 秒，预留 MCP 响应时间。并行时 `latest` 可能指向另一项工作。超时或取消时的部分文本不能作为验收结论。
-- **更新已安装版本**可运行 `bash scripts/sync_plugin.sh`。已启动的 MCP 进程需要在空闲时重载（Antigravity 的 `/mcp` 中重启 Astra 服务），新会话直接加载新配置。
-
-### 场景 A：直接把已有的调研 / 研究计划 Markdown 交给新会话自动建库开跑
-1. 启动挂在 `tmux` 里的持久会话：
-   ```bash
-   agy-research -t ar_my_topic
-   ```
-2. 在会话中输入（先 `/plan` 对齐再 `/goal`，或直接 `/goal` 全自主推进）：
-   ```text
-   /plan 请阅读我的调研与计划文档 ~/notes/survey.md 和 ~/notes/plan.md，
-   在 auto_research/projects/ 下初始化新课题（大文件目录软链到空间充足的 /mnt/data1/$USER），
-   将原文档归档至 docs/ 并提炼出 RESEARCH_PLAN.md，巡检可用 GPU，
-   调用 astra_consult (ultra) 联合审查实验方案与潜在数据泄漏风险后给出执行计划。
-   ```
-3. 确认方案后启动长程闭环：
-   ```text
-   /goal 将 RESEARCH_GOAL.json 设为 active=true, min_experiments=5 并绑定当前会话 ID，
-   配合 Astra Ultra（核心模块用 astra_code 在 worktree 实现，长训练前用 astra_review 审计）自主推进实验直至达标。
-   ```
-
-### 场景 B：运行途中无侵入巡检与断连恢复
-- **随时重连实时 TUI**：`agy-research -t ar_my_topic`（退出回后台按 `Ctrl+B` 松开再按 `D`）
-- **外部终端查看实验台账**：
-  ```bash
-  python3 ~/auto_research/scripts/log_experiment.py --project-dir ~/auto_research/projects/<topic> --show
-  ls -lt ~/auto_research/logs/astra_calls/ | head -n 10
-  tail -n 20 ~/auto_research/logs/hooks.log
-  ```
-- **意外中断接续**：`agy-research -P <topic> -t ar_my_topic -- -c` 恢复最近对话，或直接在新会话中指示读取 `projects/<topic>` 下的 `RESEARCH_PLAN.md`、`EXPERIMENTS.tsv` 与存活训练 PID 无损续跑。
+确认后输入 `/goal` 将 `RESEARCH_GOAL.json` 设为 `active=true` 并绑定当前会话 ID，即可交由 Carbon × Astra 24/7 自主推进实验、Slurm 投递续跑与 `EXPERIMENTS.tsv` 台账记录。

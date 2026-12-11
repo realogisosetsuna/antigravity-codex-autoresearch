@@ -12,9 +12,21 @@
 #   Args={"project_dir": "<auto_research_dir>/projects/<topic>", "candidate_exp_id": "exp_best"}
 
 import json
+import os
+import sys
 from pathlib import Path
 
-project_dir = str(Path(args.get("project_dir", WORKSPACES[0] if WORKSPACES else ".")).resolve())
+# The Antigravity workflow interpreter can omit __file__.
+if os.environ.get("AUTO_RESEARCH_HOME"):
+    hub_root = Path(os.environ["AUTO_RESEARCH_HOME"])
+elif "__file__" in globals():
+    hub_root = Path(__file__).resolve().parents[1]
+else:
+    hub_root = Path(args["project_dir"]).resolve().parents[1]
+sys.path.insert(0, str(hub_root / "scripts"))
+from ar_config import project_path
+
+project_dir = project_path(args.get("project_dir") or (WORKSPACES[0] if WORKSPACES else "."), write=True)
 candidate_exp_id = str(args.get("candidate_exp_id", "latest_winner"))
 
 ATTRIBUTION_SCHEMA = {
@@ -63,6 +75,8 @@ ATTRIBUTION_SCHEMA = {
     ],
 }
 
+out_path = project_path(project_dir / "runs" / "ablation_attribution_report.json", write=True)
+project_path(project_dir / "CANONICAL_STORYLINE.md", write=True)
 phase("Astra Ultra Component-Level Attribution & Occam's-Razor Audit")
 report = await agent(
     f"Project directory: `{project_dir}` | Target candidate: `{candidate_exp_id}`\n\n"
@@ -75,11 +89,13 @@ report = await agent(
     f"   - Classify each component: `ESSENTIAL`, `SYNERGISTIC`, `REDUNDANT_PRUNE` (negligible gain -> strip out!), "
     f"     `HARMFUL_PRUNE` (hurts OOD/guardrails -> remove!), or `CONFOUNDER_WARNING` (gain comes from unmatched compute/EMA/smoothing);\n"
     f"   - Distill honest negative/cautionary findings (falsified priors, anti-correlations) as first-class paper insights.\n"
-    f"3. Save the full JSON verdict to `{project_dir}/runs/ablation_attribution_report.json` and update "
+    f"3. Return the full JSON verdict and update "
     f"`{project_dir}/CANONICAL_STORYLINE.md` with the verified attribution table and cautionary findings.",
     schema=ATTRIBUTION_SCHEMA,
     role="Astra Attribution Critic",
 )
 
+out_path.parent.mkdir(parents=True, exist_ok=True)
+out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 log(f"Attribution verdict for {candidate_exp_id}: {report['verdict']}")
 print(json.dumps(report, ensure_ascii=False, indent=2))

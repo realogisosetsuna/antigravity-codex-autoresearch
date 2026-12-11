@@ -1,70 +1,56 @@
-# Agent Handoff & Offline Bootstrap Guide (`auto_research`)
+# Agent Handoff & Shared-HPC Bootstrap Guide (`antigravity-codex-autoresearch`)
 
-> **面向新节点上的 Antigravity 会话（Agent）**：
-> 本离线包包含完整的 **Antigravity (Gemini 4 Carbon) × OpenAI Codex (GPT-6.3-Astra `ultra`) Auto Research v2.0 自治科研系统**（融合 ScientistTwo 双保真双池探索漏斗、奥卡姆剃刀归因消融、跨家族实验型审稿 Rebuttal 闭环与四维 CoE 完整性审计），**完全不依赖 `gh` CLI 或 GitHub 网络访问**，在任意 Linux 单机或多节点集群上解压即可原位部署启用。
+> **面向当前节点（`login01` 多人共享账号隔离环境）及任意新节点上的 Antigravity 会话（Agent）**：
+> 本仓库包含完整的 **Antigravity (Gemini 4 Carbon) × OpenAI Codex (GPT-6.3-Astra `ultra`) Auto Research v2.0.1 自治科研系统**，原生支持**多人共享账号零泄漏隔离**、**无 `systemd` 用户态 24/7 Mihomo 常驻代理**、**Lustre 本地 SQLite 加速**与 **Slurm 离线 GPU 节点调度**。
 
 ---
 
-## 1. 给新节点 Agent 的标准部署步骤（30 秒到位）
+## 1. 标准部署与自检步骤（幂等安全）
 
-如果用户将压缩包（`.tar.gz`）或解压后的 `auto_research` 目录交给你，请按以下步骤完成初始化：
-
-### Step 1：确认安装位置并解压（如尚未解压）
-推荐将 `auto_research` 放置在用户主目录或工作区根目录下（例如 `~/auto_research` 或 `/mnt/workspace/$USER/auto_research`）：
+无论当前 Shell 的 `$HOME` 是共享目录（如 `/HOME/labgroup/labacct7`）还是隔离目录（`hpcuser/.isolated-agy/home`），直接运行：
 ```bash
-# 若当前收到的是 .tar.gz 压缩包（示例解压至 ~/auto_research）：
-tar -xzf auto_research_*.tar.gz -C ~/
-cd ~/auto_research
-```
-
-### Step 2：运行一键离线安装脚本（无需 GitHub / 外网）
-```bash
+cd /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch
 bash ./install.sh
 ```
-`./install.sh` 会自动完成以下本地配置并跑通 端到端回归自检：
-1. 将当前节点的真实绝对路径渲染进 `plugins/auto-research/mcp_config.json` 与 `plugins/auto-research/hooks.json`；
-2. 创建软链接 `~/.local/bin/agy-research`、`~/.codex/astra-ro.config.toml`、`~/.codex/astra-code.config.toml`（若包内含离线 `vendor/mihomo` 二进制且本机尚未安装，还会自动安装至 `~/.local/bin/mihomo`）；
-3. 注册 `~/.agents/plugins.json` 并执行 `agy plugin validate --strict`、`agy plugin install`、`agy plugin enable auto-research`；
-4. 运行 `python3 scripts/self_check.py`，验证 Stdio MCP 协议（`astra_consult` / `astra_code` / `astra_resume` / `astra_review` / `astra_wait`，默认 `ultra`，可显式选择后台 `persistent`，单次 MCP 请求超时为 3600 秒）、`EVAL_PROTOCOL.lock.json` 评测锁、`HYPOTHESIS_TREE.json` 有界三态探索器、四维 CoE `integrity_audit.py`、`PreToolUse` 安全护栏、`Stop` 质量门禁及 v1 在跑项目无损迁移套件全部就绪。
-
-> **注意**：请检查 `~/.local/bin` 是否已在用户的 `~/.bashrc`（或 `~/.zshrc`）的 `PATH` 中；若不在，请追加 `export PATH="$HOME/.local/bin:$PATH"`。新安装的插件与 MCP Server 在**下一次新启动的 `agy` / `agy-research` 会话**中自动挂载生效。
+`./install.sh` 会自动完成：
+1. 若检测到 `hpcuser` 隔离目录且尚未创建 `config/cluster.local.json`，自动从 `config/cluster.shared_hpc.example.json` 生成当前节点的隔离与 Slurm 拓扑配置（权限 `0600`）；
+2. 将 `agy-research` / `hpcuser-agy-research` 软链至 `hpcuser/bin/`，将 `astra-{ro,code}.config.toml` 软链至 `hpcuser/.codex/`，并将 `mihomo` 二进制私有化至 `hpcuser/bin/mihomo`（**绝不写入共享 `$HOME`**）；
+3. 渲染插件 `mcp_config.json` 与 `hooks.json`，非破坏式合并 `plugins.json`，并通过 `hpcuser-agy` 安装启用 `auto-research` 插件；
+4. 运行 `python3 scripts/self_check.py` 执行全部隔离边界、MCP 协议、多租户安全护栏与 Slurm 脚本生成回归断言。
 
 ---
 
-## 2. 按需可选配置
+## 2. 24/7 本机独立代理启用（彻底摆脱 SSH `-R` 断连）
 
-### A. 本机 24/7 独立代理（脱离笔记本 SSH `-R` 反向隧道）
-若该节点访问 Google / OpenAI 需要代理，且已有 Clash 订阅链接或导出的 YAML 文件（使用 `full_with_mihomo` 包时 `mihomo` 二进制已自动就绪）：
 ```bash
-# 方式 1：用户在终端交互隐藏输入订阅链接（不回显、配置自动 0600 权限，默认锁定日本 1x 低倍率节点）
-python3 ~/auto_research/proxy/setup_local_mihomo.py setup --prompt-url
+HUB="/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/antigravity-codex-autoresearch"
 
-# 方式 2：直接导入已下载的 Clash YAML 配置文件
-python3 ~/auto_research/proxy/setup_local_mihomo.py setup --import-yaml /path/to/config.yaml
+# 隐藏输入订阅链接启动用户态自愈守护进程（默认监听 127.0.0.1:28432，配置位于 hpcuser/.isolated-agy/mihomo）
+python3 "$HUB/proxy/setup_local_mihomo.py" setup --prompt-url
 
-# 检查连通性（Google Antigravity / CloudCode PA / OpenAI API / GitHub / HuggingFace）
-python3 ~/auto_research/proxy/setup_local_mihomo.py status
+# 检查守护进程 PID、锁定出口节点与 AI API 连通性（内置每 15 分钟 sync-dns 自动同步订阅源私有 DNS）
+python3 "$HUB/proxy/setup_local_mihomo.py" status
+python3 "$HUB/proxy/setup_local_mihomo.py" sync-dns
 ```
-
-### B. 单机 / 多节点 GPU 与数据盘配置
-- **单机模式（零配置开箱即用）**：不创建 `config/cluster.local.json` 时，`python3 scripts/cluster_ctl.py status` 会自动探测本机所有物理 GPU 及挂载磁盘（`/mnt/data*`），并支持 `launch-bg` / `check-job` 后台训练。
-- **多节点集群模式**：
-  ```bash
-  cp config/cluster.example.json config/cluster.local.json
-  # 按当前集群真实节点 IP、SSH 用户名、本地数据盘与只读保护目录编辑 config/cluster.local.json
-  python3 scripts/cluster_ctl.py status
-  ```
 
 ---
 
 ## 3. 启动长程自治科研任务标准流程
 
-1. 在终端使用 `tmux` 持久守护启动新会话（自动加载已安装的 `auto-research` 插件与 `auto-research-codex` MCP）：
+1. 使用隔离 `tmux` 服务（`tmux -L hpcuser_ar`）启动持久会话：
    ```bash
-   ~/.local/bin/agy-research -t ar_<topic>
+   /DEMOFS/sharedpool/labgroup/labacct6/hpcuser/bin/agy-research -t ar_<topic>
    ```
-2. 若用户提供了调研或实验计划 Markdown 文档：
-   - 调用 `bash scripts/init_experiment.sh projects/<topic> "<研究目标>" [大数据盘目录]` 初始化独立 Git 实验仓库与共享记忆总线（`RESEARCH_PLAN.md`、`RESEARCH_GOAL.json`、`EXPERIMENTS.tsv`、`BLOCKERS.md`）；
-   - 使用 `astra_consult`（GPT-6.3-Astra `ultra`，`read-only`）联合审查实验设计与潜在数据泄漏风险；
-   - 核心复杂算法模块使用 `astra_code`（`use_worktree: true`）在隔离 Git worktree 中实现并合入主分支，长时训练前使用 `astra_review` 独立审计；
+2. 初始化课题并推进闭环：
+   - 调用 `bash scripts/init_experiment.sh <topic> "<研究目标>"` 创建独立 Git 实验库与共享记忆总线；
+   - 在 `login01` 登录节点提前将 HuggingFace 模型与数据集缓存至共享 Lustre（计算节点离线运行 `HF_HUB_OFFLINE=1`）；
+   - 核心模块通过 `astra_code`（`use_worktree: true`）实现，多卡或长时 Slurm 作业前调用 `astra_review` 独立审查（已启用 `timeoutSeconds: 3600` 与 `ultra >= 1800s` 超时下限；预计 >5 分钟的复杂 `ultra` 审查可传 `background: true` 并用 `astra_wait` 轮询/恢复，按具体任务 ID 取回结果）；
+   - 使用 `python3 scripts/cluster_ctl.py slurm-submit` 提交带 `/dev/shm` 内存盘加速与 `USR1` 预超时信号的 Slurm 作业，并通过 `schedule` + `slurm-check` 异步巡检；
    - 每轮实验真实完成后使用 `python3 scripts/log_experiment.py` 记入 `EXPERIMENTS.tsv`。
+
+
+## 4. 升级和交接
+
+- 更新本地隔离版后运行 `bash scripts/sync_plugin.sh` 和 `python3 scripts/self_check.py`。保持 `hpcuser-agy`、私有 tmux、Codex 独立 SQLite 和原有代理配置。新服务注册名为 `astra`，已有服务在取回所有异步任务后再用 `/mcp` 重载。四个入口默认 `gpt-6.3-astra` + `ultra`，显式选择 `persistent` 时立即返回 `job_id`，最多运行 7200 秒。
+- 遵循 [ScientistTwo 课题操作说明](plugins/auto-research/skills/auto-research/SKILL.md)。先锁定基线评测协议，再配对演化候选和新种子做子集快筛，晋级全量并做消融、跨模型评审和完整性审计。开关由项目的 `quality_gates` 决定。
+- 已有项目先用 `migrate_project_v2.py --dry-run --project-dir "$project_dir"` 检查历史。保留在写的旧台账与目标。论文阶段另见 [paper-orchestra](plugins/auto-research/skills/paper-orchestra/SKILL.md)。

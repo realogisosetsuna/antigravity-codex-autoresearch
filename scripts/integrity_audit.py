@@ -29,20 +29,20 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import load_cluster_config  # noqa: E402
+from ar_config import get_runtime_profile, project_path  # noqa: E402
 from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import parse_ledger  # noqa: E402
 
 
 def build_http_opener() -> urllib.request.OpenerDirector:
-    cfg, _ = load_cluster_config()
-    port = int((cfg.get("local_mihomo") or {}).get("proxy_port") or 27890)
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
-            px = f"http://127.0.0.1:{port}"
-            return urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
-    except OSError:
-        pass
+    profile = get_runtime_profile()
+    for port in (profile.mihomo_proxy_port, profile.fallback_tunnel_port):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                px = f"http://127.0.0.1:{port}"
+                return urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
+        except OSError:
+            continue
     return urllib.request.build_opener()
 
 
@@ -152,7 +152,8 @@ def audit_i1_scores(proj_dir: Path, repro_cmd: str | None, strict_clean_git: boo
     repro_ran = False
     if repro_cmd:
         repro_ran = True
-        r = subprocess.run(repro_cmd, shell=True, cwd=str(proj_dir), capture_output=True, text=True)
+        r = subprocess.run(repro_cmd, shell=True, cwd=str(proj_dir), capture_output=True, text=True,
+                           env=get_runtime_profile().build_isolated_env())
         if r.returncode != 0:
             issues.append(f"Reproduction command failed (rc={r.returncode}): {(r.stderr or r.stdout)[-400:]}")
 
@@ -167,9 +168,11 @@ def audit_i1_scores(proj_dir: Path, repro_cmd: str | None, strict_clean_git: boo
 
 def audit_i2_spec(proj_dir: Path, require_lock: bool) -> dict[str, Any]:
     issues: list[str] = []
-    lock_path = proj_dir / LOCK_FILENAME
+    lock_path = project_path(proj_dir / LOCK_FILENAME)
     if lock_path.is_file():
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if require_lock and lock_data.get("active", True) is not True:
+            issues.append("Evaluation lock is inactive.")
         ok, lock_issues = verify_lock_data(proj_dir, lock_data)
         if not ok:
             issues.extend(lock_issues)
@@ -189,13 +192,15 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
     bib_files = sorted(set(list(proj_dir.glob("*.bib")) + list(proj_dir.glob("paper/**/*.bib")) + list(proj_dir.glob("docs/**/*.bib"))))
     bib_entries: dict[str, dict[str, str]] = {}
     for bf in bib_files:
-        for ent in parse_bibtex_entries(bf.read_text(encoding="utf-8", errors="replace")):
+        for ent in parse_bibtex_entries(project_path(bf).read_text(encoding="utf-8", errors="replace")):
             bib_entries[ent["key"]] = ent
 
     cited_keys: set[str] = set()
     inline_arxiv_ids: set[str] = set()
     for mp in manuscripts:
+        mp = project_path(mp)
         if not mp.is_file():
+            issues.append(f"Manuscript not found: {mp}")
             continue
         txt = mp.read_text(encoding="utf-8", errors="replace")
         if mp.suffix == ".tex":
@@ -206,7 +211,7 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
         for am in re.finditer(r"\barXiv:(\d{4}\.\d{4,5})(?:v\d+)?\b", txt, re.I):
             inline_arxiv_ids.add(am.group(1))
 
-    if cited_keys and bib_files:
+    if cited_keys:
         missing_bib = sorted(k for k in cited_keys if k not in bib_entries)
         if missing_bib:
             issues.append(f"Undefined BibTeX citation keys in LaTeX: {missing_bib}")
@@ -262,7 +267,7 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
 def audit_i4_method_code(proj_dir: Path, require_alignment_file: bool) -> dict[str, Any]:
     issues: list[str] = []
     warnings: list[str] = []
-    align_path = proj_dir / "runs" / "method_code_alignment.json"
+    align_path = project_path(proj_dir / "runs" / "method_code_alignment.json")
     checked_mappings = 0
     if not align_path.is_file():
         msg = f"`{align_path}` not found (generate via `astra_review` / `paper-orchestra` skill)."
@@ -273,11 +278,11 @@ def audit_i4_method_code(proj_dir: Path, require_alignment_file: bool) -> dict[s
         return {"passed": len(issues) == 0, "alignment_file_present": False, "checked_mappings": 0, "issues": issues, "warnings": warnings}
 
     data = json.loads(align_path.read_text(encoding="utf-8"))
-    if not data.get("aligned", False):
-        issues.append(f"`method_code_alignment.json` reports `aligned=false`: {data.get('discrepancies')}")
+    if data.get("aligned") is not True or data.get("discrepancies"):
+        issues.append(f"`method_code_alignment.json` reports unresolved discrepancies: {data.get('discrepancies')}")
     for mp in data.get("mappings") or []:
         rel = str(mp.get("file") or "")
-        fp = (proj_dir / rel).resolve(strict=False)
+        fp = project_path(proj_dir / rel)
         if not rel or not fp.is_file():
             issues.append(f"Method-code mapping references non-existent file `{rel}` for claim `{mp.get('claim')}`")
             continue
@@ -288,6 +293,8 @@ def audit_i4_method_code(proj_dir: Path, require_alignment_file: bool) -> dict[s
             issues.append(f"Method-code mapping line range {rel}:{s_ln}-{e_ln} out of bounds (file has {total_lines} lines)")
         else:
             checked_mappings += 1
+    if require_alignment_file and not checked_mappings:
+        issues.append("No valid method-to-code mapping found.")
 
     return {
         "passed": len(issues) == 0,
@@ -322,7 +329,8 @@ def main() -> int:
     p.add_argument("--output", default=None, help="Output JSON report path (default: <project_dir>/runs/integrity_audit_report.json)")
     args = p.parse_args()
 
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
+    out_path = project_path(args.output or (proj_dir / "runs" / "integrity_audit_report.json"), write=True)
     manuscripts = discover_manuscripts(proj_dir, args.manuscript)
 
     i1 = audit_i1_scores(proj_dir, args.repro_cmd, args.strict_clean_git)
@@ -345,7 +353,6 @@ def main() -> int:
         },
     }
 
-    out_path = Path(args.output).resolve() if args.output else (proj_dir / "runs" / "integrity_audit_report.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

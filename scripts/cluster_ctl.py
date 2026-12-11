@@ -1,19 +1,33 @@
 #!/usr/bin/env python3
-"""Zero-echo multi-node GPU, disk, background job, and data-transfer controller for Auto Research.
+"""Zero-echo multi-node GPU, Slurm queue, Lustre/RAM-disk, and job controller for Auto Research.
 
-Reads node topology and storage/reserve policies from `config/cluster.local.json` (gitignored)
-or `~/.config/auto-research/cluster.json`, falling back automatically to single-node local discovery
-when cloned on a standalone GPU host.
+Supports two cluster execution topologies cleanly:
+1. Shared-Account Slurm + Lustre HPC (`scheduler.mode = "slurm"`, e.g. `login01` + `gpu08`/`demo-gpu`/`ai`):
+   - `status`: Reports Lustre/local disk capacity, Slurm partition states, separates OUR jobs
+     (`JobName` starting with `<owner>_` or `WorkDir` inside `WORKSPACE_ROOT`) from labmates' jobs
+     sharing the same Linux UID, and live-probes `nvidia-smi` + `/dev/shm` via isolated SSH on any
+     compute node where we hold an active `RUNNING` Slurm allocation (`pam_slurm_adopt`).
+   - `slurm-submit`: Generates & submits isolated `.sbatch` scripts with `<owner>_ar_` job-name prefix,
+     `HF_HUB_OFFLINE=1` for air-gapped GPU nodes, per-job `/dev/shm/<owner>_${SLURM_JOB_ID}` RAM-disk
+     compiler/temp cache with `trap` cleanup (protecting tiny `/tmp` loop disks & Lustre MDS),
+     `--signal=B:USR1@300` pre-timeout checkpointing, and `--dependency` chaining for 2h queues.
+   - `slurm-check` / `slurm-cancel`: Monitors Slurm state + Lustre logs, and strictly verifies workspace
+     ownership before `scancel` so another labmate's job on a shared UID can NEVER be cancelled.
+2. Direct Multi-Node SSH / Single-Node GPU Hosts (`status`, `recommend-gpus`, `exec`, `launch-bg`, `check-job`, `sync`).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import contextlib
+import datetime as dt
 import json
 import os
+import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,10 +37,18 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import USER_HOME, load_cluster_config  # noqa: E402
+from ar_config import RuntimeProfile, load_cluster_config  # noqa: E402
 
 CLUSTER_CFG, _ = load_cluster_config()
+PROFILE = RuntimeProfile(CLUSTER_CFG)
+USER_HOME = PROFILE.workspace_root
+
 NODES: dict[str, dict[str, Any]] = CLUSTER_CFG.get("nodes") or {}
+SCHED_CFG: dict[str, Any] = CLUSTER_CFG.get("scheduler") or {}
+SCHED_MODE = str(SCHED_CFG.get("mode") or ("slurm" if (PROFILE.isolated_mode and shutil.which("sbatch")) else "ssh")).strip().lower()
+JOB_PREFIX = str(SCHED_CFG.get("job_name_prefix") or f"{PROFILE.owner_tag}_ar_").strip()
+OWNER_PREFIX = f"{PROFILE.owner_tag}_"
+
 EXISTING_ASKPASS = Path(str(CLUSTER_CFG.get("ssh_askpass_helper") or "")) if CLUSTER_CFG.get("ssh_askpass_helper") else None
 AGENT_CRED_FILE = Path(str(CLUSTER_CFG.get("credential_file") or (USER_HOME / "agent.md")))
 PROD_ROOT = Path(str(CLUSTER_CFG.get("production_root") or "")) if CLUSTER_CFG.get("production_root") else None
@@ -78,10 +100,26 @@ def local_node_name() -> str:
     return h
 
 
+def base_ssh_args() -> list[str]:
+    args = [
+        "ssh",
+        "-T",
+        "-n",
+        "-o",
+        "ConnectTimeout=6",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]
+    ssh_cfg = PROFILE.agy_home / ".ssh" / "config"
+    if PROFILE.isolated_mode and ssh_cfg.is_file():
+        args.extend(["-F", str(ssh_cfg)])
+    return args
+
+
 @contextlib.contextmanager
 def askpass_env():
-    """Yield an environment dict configured with a zero-echo SSH_ASKPASS helper."""
-    env = os.environ.copy()
+    """Yield an isolated environment dict configured with a zero-echo SSH_ASKPASS helper."""
+    env = PROFILE.build_isolated_env()
     if EXISTING_ASKPASS and EXISTING_ASKPASS.is_file() and os.access(EXISTING_ASKPASS, os.X_OK):
         env.update(
             SSH_ASKPASS=str(EXISTING_ASKPASS),
@@ -91,7 +129,8 @@ def askpass_env():
         yield env
         return
 
-    with tempfile.TemporaryDirectory(prefix="ar_askpass_") as tmpdir:
+    tmp_root = PROFILE.ensure_isolated_tmp()
+    with tempfile.TemporaryDirectory(prefix="ar_askpass_", dir=str(tmp_root)) as tmpdir:
         helper = Path(tmpdir) / "askpass.py"
         helper.write_text(build_askpass_code(AGENT_CRED_FILE), encoding="utf-8")
         os.chmod(helper, 0o700)
@@ -104,50 +143,48 @@ def askpass_env():
 
 
 def run_on_node(node: str, remote_bash: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    if node not in NODES:
-        raise ValueError(f"Unknown node `{node}` (configured nodes: {', '.join(NODES)})")
-
     here = local_node_name()
-    if here == node or NODES[node].get("ip") in ("127.0.0.1", "localhost"):
+    node_meta = NODES.get(node) or {"ip": node, "user": os.environ.get("USER") or USER_HOME.name}
+    env_iso = PROFILE.build_isolated_env()
+
+    if here == node or node_meta.get("ip") in ("127.0.0.1", "localhost"):
         return subprocess.run(
             ["bash", "-lc", remote_bash],
             capture_output=True,
             text=True,
+            env=env_iso,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
 
-    target = f"{NODES[node]['user']}@{NODES[node]['ip']}"
-    base_ssh = [
-        "ssh",
-        "-T",
-        "-n",
-        "-o",
-        "ConnectTimeout=8",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]
-
-    batch_cmd = base_ssh + ["-o", "BatchMode=yes", target, f"bash -lc {shlex.quote(remote_bash)}"]
+    target = f"{node_meta['user']}@{node_meta['ip']}" if node_meta.get("user") else str(node_meta["ip"])
+    b64_script = base64.b64encode(remote_bash.encode("utf-8")).decode("ascii")
+    remote_entry = f"echo {b64_script} | base64 -d | bash"
+    ssh_base = base_ssh_args()
+    batch_cmd = ssh_base + ["-o", "BatchMode=yes", target, remote_entry]
     r1 = subprocess.run(
         batch_cmd,
         capture_output=True,
         text=True,
+        env=env_iso,
         timeout=min(timeout, 12),
         stdin=subprocess.DEVNULL,
     )
     if r1.returncode == 0:
         return r1
 
-    if "Permission denied" not in (r1.stderr or "") and r1.returncode != 255:
+    if "Permission denied" not in (r1.stderr or "") or "no active jobs on this node" in (r1.stderr or ""):
+        return r1
+
+    if not AGENT_CRED_FILE.is_file() and not (EXISTING_ASKPASS and EXISTING_ASKPASS.is_file()):
         return r1
 
     with askpass_env() as env:
-        ask_cmd = base_ssh + [
+        ask_cmd = ssh_base + [
             "-o",
             "NumberOfPasswordPrompts=1",
             target,
-            f"bash -lc {shlex.quote(remote_bash)}",
+            remote_entry,
         ]
         return subprocess.run(
             ask_cmd,
@@ -259,13 +296,140 @@ def load_production_reservations() -> dict[str, set[int]]:
     return reserved
 
 
+def query_slurm_overview() -> dict[str, Any]:
+    """Inspect Slurm partitions and separate OUR jobs from shared-account labmates' jobs."""
+    info: dict[str, Any] = {
+        "available": False,
+        "partitions": [],
+        "our_jobs": [],
+        "other_shared_uid_jobs_count": 0,
+        "allocated_our_nodes": [],
+    }
+    if not shutil.which("squeue"):
+        return info
+
+    info["available"] = True
+    ws_str = str(PROFILE.workspace_root)
+    acct_user = os.environ.get("USER") or ""
+
+    # 1. Partition summary
+    if shutil.which("sinfo"):
+        target_parts = list((SCHED_CFG.get("partitions") or {}).keys()) or ["temp", "demo-gpu", "ai"]
+        try:
+            r_si = subprocess.run(
+                ["sinfo", "-p", ",".join(target_parts), "-h", "-o", "%P|%a|%l|%D|%T|%N"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if r_si.returncode == 0:
+                for ln in r_si.stdout.splitlines():
+                    cols = ln.strip().split("|")
+                    if len(cols) >= 6:
+                        info["partitions"].append(
+                            {
+                                "partition": cols[0].rstrip("*"),
+                                "avail": cols[1],
+                                "timelimit": cols[2],
+                                "nodes": int(cols[3]) if cols[3].isdigit() else cols[3],
+                                "state": cols[4],
+                                "nodelist": cols[5],
+                            }
+                        )
+        except Exception:
+            pass
+
+    # 2. User jobs on shared UID: classify strictly by WorkDir (`%Z`) or owner prefix (`%j`)
+    try:
+        cmd_sq = ["squeue", "-h", "-o", "%i|%P|%j|%T|%M|%D|%R|%Z"]
+        if acct_user:
+            cmd_sq[1:1] = ["-u", acct_user]
+        r_sq = subprocess.run(cmd_sq, capture_output=True, text=True, timeout=8)
+        alloc_nodes: set[str] = set()
+        if r_sq.returncode == 0:
+            for ln in r_sq.stdout.splitlines():
+                cols = ln.strip().split("|", 7)
+                if len(cols) < 8:
+                    continue
+                jid, part, jname, state, elapsed, nnodes, nodelist, workdir = cols
+                is_ours = (
+                    jname.startswith(OWNER_PREFIX)
+                    or jname.startswith(JOB_PREFIX)
+                    or workdir == ws_str
+                    or workdir.startswith(ws_str.rstrip("/") + "/")
+                )
+                if is_ours:
+                    info["our_jobs"].append(
+                        {
+                            "job_id": jid,
+                            "partition": part,
+                            "name": jname,
+                            "state": state,
+                            "elapsed": elapsed,
+                            "nodes": nnodes,
+                            "nodelist_or_reason": nodelist,
+                            "workdir": workdir,
+                        }
+                    )
+                    if state == "RUNNING" and nodelist and not nodelist.startswith("("):
+                        for tok in nodelist.split(","):
+                            tok = tok.strip()
+                            if tok and "[" not in tok:
+                                alloc_nodes.add(tok)
+                else:
+                    info["other_shared_uid_jobs_count"] += 1
+        info["allocated_our_nodes"] = sorted(alloc_nodes)
+    except Exception as exc:
+        info["error"] = str(exc)
+
+    return info
+
+
+def verify_slurm_job_ownership(job_id: str) -> tuple[bool, str]:
+    """Verify via `scontrol show job` (or local ledger) that `job_id` belongs to `PROFILE.workspace_root`."""
+    ws_str = str(PROFILE.workspace_root)
+    if shutil.which("scontrol"):
+        try:
+            r = subprocess.run(
+                ["scontrol", "show", "job", "-o", str(job_id)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                txt = r.stdout.strip()
+                m_name = re.search(r"\bJobName=(\S+)", txt)
+                m_wdir = re.search(r"\bWorkDir=(\S+)", txt)
+                m_cmd = re.search(r"\bCommand=(\S+)", txt)
+                jname = m_name.group(1) if m_name else ""
+                wdir = m_wdir.group(1) if m_wdir else ""
+                jcmd = m_cmd.group(1) if m_cmd else ""
+                if (
+                    jname.startswith(OWNER_PREFIX)
+                    or jname.startswith(JOB_PREFIX)
+                    or wdir == ws_str
+                    or wdir.startswith(ws_str.rstrip("/") + "/")
+                    or jcmd.startswith(ws_str.rstrip("/") + "/")
+                ):
+                    return True, f"Verified owned job `{job_id}` (name={jname}, workdir={wdir})"
+                return (
+                    False,
+                    f"REFUSING to touch Slurm job `{job_id}`: belongs to another shared-UID session "
+                    f"(JobName={jname}, WorkDir={wdir}, expected under `{ws_str}`).",
+                )
+        except Exception as exc:
+            return False, f"Failed to query `scontrol show job {job_id}`: {exc}"
+    return False, f"Cannot verify ownership of Slurm job `{job_id}` (`scontrol` unavailable or job not found)."
+
+
 def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
     reserved = load_production_reservations()
     results: dict[str, Any] = {}
 
     def _one(n: str) -> dict[str, Any]:
+        meta = NODES.get(n) or {"ip": n, "home": str(USER_HOME), "disks": [str(USER_HOME), "/dev/shm"]}
         r_stat = RESERVE_STATUS if (RESERVE_HOST and n == RESERVE_HOST) else ""
-        script = REMOTE_PROBE_PY.replace("__DISKS__", json.dumps(NODES[n]["disks"])).replace(
+        script = REMOTE_PROBE_PY.replace("__DISKS__", json.dumps(meta.get("disks") or [str(USER_HOME)])).replace(
             "__RESERVE_STATUS__", json.dumps(r_stat)
         )
         cmd = f"python3 -c {shlex.quote(script)}"
@@ -304,7 +468,6 @@ def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
 
                 if broker_info:
                     if idx in ar_owned:
-                        # Owned by auto_research: reusable if no real job PID is active AND not yielding to higher priority
                         g["available_for_research"] = (len(real_pids) == 0 and not yield_to and idx not in prod_set)
                     elif idx in prod_set or idx in excluded_set:
                         g["available_for_research"] = False
@@ -326,13 +489,15 @@ def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
                     else:
                         g["available_for_research"] = bool(g["idle"])
             data["node"] = n
-            data["ip"] = NODES[n]["ip"]
-            data["home"] = NODES[n]["home"]
+            data["ip"] = meta.get("ip", n)
+            data["home"] = meta.get("home", str(USER_HOME))
             data["ok"] = True
             return data
         except Exception as exc:
             return {"node": n, "ok": False, "error": str(exc)}
 
+    if not node_list:
+        return results
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(node_list))) as pool:
         futs = {n: pool.submit(_one, n) for n in node_list}
         for n in node_list:
@@ -341,27 +506,62 @@ def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    node_list = [x.strip() for x in args.nodes.split(",") if x.strip() in NODES]
+    slurm_info = query_slurm_overview() if (SCHED_MODE == "slurm" or shutil.which("squeue")) else {"available": False}
+    raw_nodes = [x.strip() for x in args.nodes.split(",") if x.strip()]
+
+    # In Slurm mode without explicit `--nodes`, probe local orchestrator + our currently RUNNING Slurm nodes
+    if SCHED_MODE == "slurm" and args.nodes == ",".join(NODES.keys()):
+        probe_targets: list[str] = []
+        here = local_node_name()
+        if here in NODES:
+            probe_targets.append(here)
+        for an in slurm_info.get("allocated_our_nodes") or []:
+            if an not in probe_targets:
+                probe_targets.append(an)
+        node_list = probe_targets or [n for n in raw_nodes if n in NODES]
+    else:
+        node_list = [n for n in raw_nodes if (n in NODES or SCHED_MODE == "slurm")]
+
     data = probe_all_nodes(node_list)
     if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        out_json = {"scheduler_mode": SCHED_MODE, "nodes": data, "slurm": slurm_info}
+        print(json.dumps(out_json, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"Local host: {local_node_name()}")
+    print(f"Local host: {local_node_name()} | Scheduler mode: {SCHED_MODE} | Isolated workspace: {PROFILE.workspace_root}")
+    if slurm_info.get("available"):
+        print("\n=== Slurm Partitions & Shared-Account Queue ===")
+        for pt in slurm_info.get("partitions", []):
+            print(
+                f"  PART {pt['partition']:<10}: avail={pt['avail']} | limit={pt['timelimit']:<10} | "
+                f"nodes={pt['nodes']} ({pt['state']}) | {pt['nodelist']}"
+            )
+        our_jobs = slurm_info.get("our_jobs", [])
+        other_cnt = slurm_info.get("other_shared_uid_jobs_count", 0)
+        print(
+            f"  Queue Summary (`{os.environ.get('USER', '')}`): "
+            f"OUR jobs (`{PROFILE.owner_tag}`): {len(our_jobs)} | "
+            f"OTHER labmates' jobs on shared UID (DO NOT TOUCH): {other_cnt}"
+        )
+        for jb in our_jobs:
+            print(
+                f"    [OUR JOB {jb['job_id']}] {jb['name']:<26} | {jb['partition']:<8} | "
+                f"{jb['state']:<9} | {jb['elapsed']:<8} | {jb['nodelist_or_reason']}"
+            )
+
     for n in node_list:
         info = data[n]
+        ip_lbl = (NODES.get(n) or {}).get("ip", n)
         if not info.get("ok"):
-            print(f"\n[{n} ({NODES[n]['ip']})] UNREACHABLE: {info.get('error')}")
+            print(f"\n[{n} ({ip_lbl})] UNREACHABLE / NO ACTIVE SLURM ALLOCATION: {info.get('error')}")
             continue
         free_gpus = [
             f"{g['index']}(standby)" if g.get("reserved_by_us") else str(g["index"])
             for g in info.get("gpus", [])
             if g.get("available_for_research")
         ]
-        print(
-            f"\n[{n} ({info['ip']}) | home={info['home']}] "
-            f"Claimable Research GPUs: [{','.join(free_gpus) if free_gpus else 'NONE'}]"
-        )
+        gpu_hdr = f"Claimable Research GPUs: [{','.join(free_gpus) if free_gpus else 'NONE'}]" if info.get("gpus") else "CPU/Login Orchestrator Node (0 local GPUs)"
+        print(f"\n[{n} ({info['ip']}) | home={info['home']}] {gpu_hdr}")
         for g in info.get("gpus", []):
             owner = g.get("broker_owner")
             granted_to = g.get("granted_to")
@@ -372,39 +572,65 @@ def cmd_status(args: argparse.Namespace) -> int:
                 if granted_to and granted_to != "auto_research":
                     tag = f"RESERVED_FOR_{granted_to.upper()} (priority slot — reserved for {granted_to})"
                 else:
-                    tag = f"RESERVED_BY_US (claimable for auto_research via `{RESERVE_CTL} acquire --consumer auto_research --gpus {g['index']}` or auto-claimed by exec/launch-bg)"
+                    tag = f"RESERVED_BY_US (claimable for auto_research via `{RESERVE_CTL} acquire --consumer auto_research --gpus {g['index']}`)"
             elif owner == "auto_research":
                 if yield_to:
-                    tag = f"ALLOCATED_AUTO_RESEARCH (pids={real_pids} -> YIELD_ON_IDLE to '{yield_to}' per priority policy)"
+                    tag = f"ALLOCATED_AUTO_RESEARCH (pids={real_pids} -> YIELD_ON_IDLE to '{yield_to}')"
                 elif real_pids:
                     tag = f"ALLOCATED_AUTO_RESEARCH_BUSY (pids={real_pids})"
                 elif shield_pid:
-                    tag = f"ALLOCATED_AUTO_RESEARCH_IDLE (protected by 20G idle_shield pid={shield_pid}; ready for next job)"
+                    tag = f"ALLOCATED_AUTO_RESEARCH_IDLE (protected by idle_shield pid={shield_pid})"
                 else:
-                    tag = "ALLOCATED_AUTO_RESEARCH_IDLE (ready for next job)"
+                    tag = "ALLOCATED_AUTO_RESEARCH_IDLE"
             elif g.get("prod_reserved") or g.get("excluded_in_use"):
                 who = f"owner={owner}" if owner else "production/active session"
                 tag = f"EXCLUDED_IN_USE ({who} — do NOT touch)"
             elif g.get("idle"):
                 tag = "IDLE"
             else:
-                tag = f"BUSY_EXTERNAL(pids={g.get('pids')})"
+                tag = f"BUSY(pids={g.get('pids')})"
             print(
                 f"  GPU {g['index']}: {g['name']} | {g['used_mib']}/{g['total_mib']} MiB | "
                 f"util={g['util_pct']}% | {tag}"
             )
         for d in info.get("disks", []):
             print(
-                f"  DISK {d['path']:<12}: avail={d['avail_gb']}G / {d['size_gb']}G "
+                f"  DISK {d['path']:<48}: avail={d['avail_gb']}G / {d['size_gb']}G "
                 f"(use={d['use_pct']}, inode={d['inode_pct']})"
             )
     return 0
 
 
 def cmd_recommend_gpus(args: argparse.Namespace) -> int:
-    prefer = [x.strip() for x in args.prefer.split(",") if x.strip() in NODES]
-    if not prefer:
-        prefer = list(NODES)
+    if SCHED_MODE == "slurm":
+        part_cfg = (SCHED_CFG.get("partitions") or {})
+        def_part = str(SCHED_CFG.get("default_partition") or "temp")
+        p_meta = part_cfg.get(def_part) or {}
+        slurm_info = query_slurm_overview()
+        ex_name = "demo_ar_exp01" if def_part == "temp" else f"{JOB_PREFIX}exp01"
+        payload = {
+            "ok": True,
+            "scheduler_mode": "slurm",
+            "recommended_partition": def_part,
+            "recommended_nodelist": p_meta.get("nodes", ""),
+            "gpu_model": p_meta.get("gpu_model", "NVIDIA A800 80GB"),
+            "gpus_per_node": p_meta.get("gpus_per_node", 8),
+            "max_wall": p_meta.get("max_wall", "01:55:00"),
+            "exclusive": bool(p_meta.get("exclusive", True)),
+            "shared_lustre_workspace": str(PROFILE.workspace_root),
+            "compute_ramdisk": str(SCHED_CFG.get("compute_ramdisk_root") or "/dev/shm"),
+            "compute_nodes_offline": bool(SCHED_CFG.get("compute_nodes_offline", True)),
+            "active_our_jobs": len(slurm_info.get("our_jobs") or []),
+            "other_shared_uid_jobs": slurm_info.get("other_shared_uid_jobs_count", 0),
+            "submit_example": (
+                f"python3 {HUB_ROOT}/scripts/cluster_ctl.py slurm-submit "
+                f"--name {ex_name} --partition {def_part} --workdir <project_dir> --cmd 'python3 src/train.py'"
+            ),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    prefer = [x.strip() for x in args.prefer.split(",") if x.strip() in NODES] or list(NODES)
     data = probe_all_nodes(prefer)
     best: dict[str, Any] | None = None
 
@@ -421,14 +647,16 @@ def cmd_recommend_gpus(args: argparse.Namespace) -> int:
         )
         data_disks = [
             d for d in info.get("disks", [])
-            if d["path"].startswith("/mnt/data") and d["avail_gb"] >= args.min_free_gb
+            if (d["path"].startswith("/mnt/data") or d["path"] == str(PROFILE.workspace_root))
+            and d["avail_gb"] >= args.min_free_gb
         ]
         if len(avail_objs) >= args.count and (data_disks or args.min_free_gb <= 0):
             chosen = avail_objs[: args.count]
             gpu_ids = [g["index"] for g in chosen]
             csv_ids = ",".join(str(i) for i in gpu_ids)
             user_name = NODES[n].get("user") or USER_HOME.name
-            top_disk = f"{max(data_disks, key=lambda x: x['avail_gb'])['path']}/{user_name}" if data_disks else info["home"]
+            top_d = max(data_disks, key=lambda x: x["avail_gb"])["path"] if data_disks else info["home"]
+            top_disk = top_d if top_d == str(PROFILE.workspace_root) else f"{top_d}/{user_name}"
             standby_ids = [str(g["index"]) for g in chosen if g.get("reserved_by_us")]
             best = {
                 "node": n,
@@ -450,13 +678,290 @@ def cmd_recommend_gpus(args: argparse.Namespace) -> int:
     return 0
 
 
-def prepare_node_gpus_for_research(node: str, gpus_str: str) -> str | None:
-    """Coordinate with optional `gpu_reserve_24h` priority broker before launching on `RESERVE_HOST`.
+def cmd_slurm_submit(args: argparse.Namespace) -> int:
+    workdir = Path(args.workdir).expanduser().resolve()
+    ws_str = str(PROFILE.workspace_root)
+    if PROFILE.enforce_write_boundary and not (
+        str(workdir) == ws_str or str(workdir).startswith(ws_str.rstrip("/") + "/")
+    ):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"`workdir` ({workdir}) must reside inside isolated workspace `{ws_str}`.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
 
-    - Verifies requested GPU(s) belong to `auto_research` (or auto-claims permitted `reserved_by_us` GPUs).
-    - Honors cooperative `yield_requests` at inter-wave boundaries if a higher-priority consumer needs a card.
-    - Synchronously clears any 20 GiB `idle_shield` cushion so the launched job gets 100% clean VRAM.
-    """
+    raw_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.name.strip())
+    is_gpu08 = (args.partition == "temp") or (args.nodelist == "gpu08") or (not args.nodelist and str(((SCHED_CFG.get("partitions") or {}).get(args.partition) or {}).get("nodes") or "") == "gpu08")
+    if is_gpu08:
+        # Standing order: gpu08 job names must stay neutral and NOT contain owner tag (`hpcuser`)
+        owner_tag = OWNER_PREFIX.rstrip("_")
+        clean_neutral = re.sub(rf"^{re.escape(OWNER_PREFIX)}(ar_)?", "", raw_name, flags=re.IGNORECASE)
+        if owner_tag:
+            clean_neutral = re.sub(rf"{re.escape(owner_tag)}_?", "", clean_neutral, flags=re.IGNORECASE).strip("_-")
+        job_name = clean_neutral or "demo_ar_job"
+    else:
+        job_name = raw_name if raw_name.startswith(OWNER_PREFIX) else f"{JOB_PREFIX}{raw_name}"
+
+    part_cfg = (SCHED_CFG.get("partitions") or {}).get(args.partition) or {}
+    walltime = args.time or str(part_cfg.get("max_wall") or "01:55:00")
+    nodelist = args.nodelist if args.nodelist is not None else str(part_cfg.get("nodes") or "")
+    exclusive = args.exclusive or bool(part_cfg.get("exclusive", False))
+    offline_compute = bool(SCHED_CFG.get("compute_nodes_offline", True))
+    ramdisk_root = str(SCHED_CFG.get("compute_ramdisk_root") or "/dev/shm").rstrip("/")
+    toolchain_init = str(SCHED_CFG.get("toolchain_init_script") or "").strip()
+
+    slurm_dir = workdir / "slurm"
+    logs_dir = workdir / "runs" / "slurm_logs"
+    slurm_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    script_path = slurm_dir / f"{job_name}_{ts}.sbatch"
+    out_log = str(logs_dir / f"{job_name}-%j.out")
+    err_log = str(logs_dir / f"{job_name}-%j.err")
+
+    sbatch_lines = [
+        "#!/usr/bin/env bash",
+        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --partition={args.partition}",
+        "#SBATCH --nodes=1",
+        f"#SBATCH --time={walltime}",
+        f"#SBATCH --signal={args.signal}",
+        "#SBATCH --no-requeue",
+        f"#SBATCH --chdir={workdir}",
+        f"#SBATCH --output={out_log}",
+        f"#SBATCH --error={err_log}",
+    ]
+    if nodelist and "[" not in nodelist and "," not in nodelist:
+        sbatch_lines.append(f"#SBATCH --nodelist={nodelist}")
+    elif args.nodelist:
+        sbatch_lines.append(f"#SBATCH --nodelist={args.nodelist}")
+    if exclusive:
+        sbatch_lines.append("#SBATCH --exclusive")
+    elif args.cpus_per_task > 0:
+        sbatch_lines.append(f"#SBATCH --cpus-per-task={args.cpus_per_task}")
+    if args.gres:
+        sbatch_lines.append(f"#SBATCH --gres={args.gres}")
+    if args.dependency:
+        sbatch_lines.append(f"#SBATCH --dependency={args.dependency}")
+
+    sbatch_lines.extend(
+        [
+            "",
+            "set -euo pipefail",
+            "umask 077",
+            "",
+            "# 1. Shared-account workspace & cache isolation (never write to /HOME/<shared_acct>)",
+            f"export HOME={shlex.quote(str(PROFILE.agy_home))}",
+            f"export XDG_CONFIG_HOME={shlex.quote(str(PROFILE.agy_home / '.config'))}",
+            f"export XDG_CACHE_HOME={shlex.quote(str(PROFILE.agy_cache))}",
+            f"export XDG_DATA_HOME={shlex.quote(str(PROFILE.agy_home / '.local/share'))}",
+            f"export PIP_CACHE_DIR={shlex.quote(str(PROFILE.agy_cache / 'pip'))}",
+            f"export UV_CACHE_DIR={shlex.quote(str(PROFILE.agy_cache / 'uv'))}",
+            f"export HF_HOME={shlex.quote(str(PROFILE.hf_home))}",
+            f"export PATH={shlex.quote(str(PROFILE.personal_bin_dir))}:$PATH",
+            "export CUDA_DEVICE_ORDER=PCI_BUS_ID",
+        ]
+    )
+    if args.gpus:
+        sbatch_lines.append(f"export CUDA_VISIBLE_DEVICES={shlex.quote(args.gpus)}")
+    if offline_compute:
+        sbatch_lines.extend(
+            [
+                "# 2. Air-gapped compute node protection (prevents 60s+ HuggingFace retry stalls)",
+                "export HF_HUB_OFFLINE=1",
+                "export TRANSFORMERS_OFFLINE=1",
+                "export HF_DATASETS_OFFLINE=1",
+            ]
+        )
+
+    sbatch_lines.extend(
+        [
+            "",
+            f"# 3. Per-job RAM-disk scratch on {ramdisk_root} (shields tiny /tmp loop disk & Lustre MDS)",
+            f'AR_JOB_SCRATCH="{ramdisk_root}/{PROFILE.owner_tag}_${{SLURM_JOB_ID:-local_$$}}"',
+            'mkdir -p -m 700 "$AR_JOB_SCRATCH/tmp" "$AR_JOB_SCRATCH/triton" "$AR_JOB_SCRATCH/inductor" "$AR_JOB_SCRATCH/cuda"',
+            'cleanup_ar_scratch() { rm -rf "$AR_JOB_SCRATCH" 2>/dev/null || true; }',
+            "trap cleanup_ar_scratch EXIT",
+            'export TMPDIR="$AR_JOB_SCRATCH/tmp"',
+            'export TRITON_CACHE_DIR="$AR_JOB_SCRATCH/triton"',
+            'export TORCHINDUCTOR_CACHE_DIR="$AR_JOB_SCRATCH/inductor"',
+            'export CUDA_CACHE_PATH="$AR_JOB_SCRATCH/cuda"',
+        ]
+    )
+    if toolchain_init and not args.no_toolchain:
+        sbatch_lines.extend(
+            [
+                "",
+                f"if [[ -f {shlex.quote(toolchain_init)} ]]; then",
+                f"  source {shlex.quote(toolchain_init)}",
+                "fi",
+            ]
+        )
+
+    sbatch_lines.extend(
+        [
+            "",
+            'echo "[AR-SLURM] job_id=${SLURM_JOB_ID:-none} host=$(hostname -s) gpus=${CUDA_VISIBLE_DEVICES:-ALL} start=$(date -Iseconds)"',
+            f"cd {shlex.quote(str(workdir))}",
+            args.cmd,
+            'echo "[AR-SLURM] completed=$(date -Iseconds)"',
+            "",
+        ]
+    )
+
+    script_path.write_text("\n".join(sbatch_lines), encoding="utf-8")
+    os.chmod(script_path, 0o700)
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "job_name": job_name,
+                    "partition": args.partition,
+                    "sbatch_script": str(script_path),
+                    "stdout_pattern": out_log,
+                    "stderr_pattern": err_log,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    res = subprocess.run(
+        ["sbatch", "--parsable", str(script_path)],
+        capture_output=True,
+        text=True,
+        env=PROFILE.build_isolated_env(),
+        timeout=20,
+    )
+    if res.returncode != 0:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "job_name": job_name,
+                    "sbatch_script": str(script_path),
+                    "error": (res.stderr or res.stdout).strip(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
+
+    job_id = res.stdout.strip().split(";")[0].strip()
+    record = {
+        "submitted_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "job_id": job_id,
+        "job_name": job_name,
+        "partition": args.partition,
+        "walltime": walltime,
+        "gpus": args.gpus or "ALL",
+        "dependency": args.dependency or "",
+        "workdir": str(workdir),
+        "sbatch_script": str(script_path),
+        "stdout_log": out_log.replace("%j", job_id),
+        "stderr_log": err_log.replace("%j", job_id),
+    }
+    ledger = workdir / "runs" / "slurm_jobs.jsonl"
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    print(json.dumps({"ok": True, **record}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_slurm_check(args: argparse.Namespace) -> int:
+    jid = str(args.job_id).strip()
+    state = "UNKNOWN"
+    detail = ""
+    node_alloc = ""
+
+    if shutil.which("squeue"):
+        r_sq = subprocess.run(
+            ["squeue", "-j", jid, "-h", "-o", "%T|%M|%R|%j|%Z"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if r_sq.returncode == 0 and r_sq.stdout.strip():
+            cols = r_sq.stdout.strip().splitlines()[0].split("|", 4)
+            if len(cols) >= 4:
+                state, elapsed, nodelist, jname = cols[0], cols[1], cols[2], cols[3]
+                detail = f"name={jname} elapsed={elapsed} node_or_reason={nodelist}"
+                if state == "RUNNING" and not nodelist.startswith("("):
+                    node_alloc = nodelist.split(",")[0].strip()
+
+    if state == "UNKNOWN" and shutil.which("sacct"):
+        r_sa = subprocess.run(
+            ["sacct", "-j", jid, "-n", "-P", "--format=JobIDRaw,JobName,State,ExitCode,Elapsed,NodeList"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if r_sa.returncode == 0 and r_sa.stdout.strip():
+            for ln in r_sa.stdout.strip().splitlines():
+                parts = ln.split("|")
+                if parts[0] == jid and len(parts) >= 6:
+                    state = parts[2]
+                    detail = f"name={parts[1]} exit={parts[3]} elapsed={parts[4]} node={parts[5]}"
+                    break
+
+    print(f"JOB_ID={jid} STATE={state} {detail}".strip())
+
+    if args.probe_gpus and state == "RUNNING" and node_alloc:
+        r_gpu = run_on_node(
+            node_alloc,
+            "nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv,noheader",
+            timeout=10,
+        )
+        if r_gpu.returncode == 0 and r_gpu.stdout.strip():
+            print(f"--- LIVE GPUS ON {node_alloc} ---")
+            sys.stdout.write(r_gpu.stdout)
+
+    log_candidates: list[Path] = []
+    if args.log:
+        log_candidates.append(Path(args.log))
+    elif args.workdir:
+        l_dir = Path(args.workdir).expanduser().resolve() / "runs" / "slurm_logs"
+        if l_dir.is_dir():
+            log_candidates.extend(sorted(l_dir.glob(f"*-{jid}.out")))
+            log_candidates.extend(sorted(l_dir.glob(f"*-{jid}.err")))
+
+    for lp in log_candidates:
+        if lp.is_file():
+            print(f"--- TAIL {lp} ---")
+            lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-int(args.tail) :]
+            if lines:
+                print("\n".join(lines))
+    return 0
+
+
+def cmd_slurm_cancel(args: argparse.Namespace) -> int:
+    jid = str(args.job_id).strip()
+    owned, msg = verify_slurm_job_ownership(jid)
+    if not owned:
+        print(msg, file=sys.stderr)
+        return 2
+    res = subprocess.run(["scancel", jid], capture_output=True, text=True, timeout=10)
+    if res.returncode != 0:
+        print((res.stderr or res.stdout).strip(), file=sys.stderr)
+        return res.returncode
+    print(f"Cancelled verified owned Slurm job {jid} ({msg}).")
+    return 0
+
+
+def prepare_node_gpus_for_research(node: str, gpus_str: str) -> str | None:
     if not RESERVE_HOST or node != RESERVE_HOST or not RESERVE_STATUS:
         return None
     req_ids = [int(x.strip()) for x in gpus_str.split(",") if x.strip().isdigit()]
@@ -508,6 +1013,12 @@ def cmd_exec(args: argparse.Namespace) -> int:
             return 2
 
     parts: list[str] = []
+    if PROFILE.isolated_mode:
+        parts.append(
+            f"export HOME={shlex.quote(str(PROFILE.agy_home))} "
+            f"HF_HOME={shlex.quote(str(PROFILE.hf_home))} "
+            f"PIP_CACHE_DIR={shlex.quote(str(PROFILE.agy_cache / 'pip'))}"
+        )
     if args.cwd:
         parts.append(f"cd {shlex.quote(args.cwd)}")
     if args.gpus is not None and args.gpus != "":
@@ -529,9 +1040,15 @@ def cmd_launch_bg(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "node": args.node, "gpus": args.gpus, "error": err}, ensure_ascii=False, indent=2))
             return 2
 
+    iso_export = (
+        f"export HOME={shlex.quote(str(PROFILE.agy_home))} HF_HOME={shlex.quote(str(PROFILE.hf_home))} && "
+        if PROFILE.isolated_mode
+        else ""
+    )
     launch_script = (
         f"mkdir -p {shlex.quote(str(Path(args.log).parent))} {shlex.quote(str(Path(args.pid_file).parent))} && "
         f"cd {shlex.quote(args.workdir)} && "
+        f"{iso_export}"
         f"export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES={shlex.quote(args.gpus)} && "
         f"nohup bash -lc {shlex.quote(args.cmd)} </dev/null >> {shlex.quote(args.log)} 2>&1 & "
         f"pid=$!; echo $pid > {shlex.quote(args.pid_file)}; sleep 1; "
@@ -592,15 +1109,22 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if dst_path == frozen or dst_path.startswith(frozen.rstrip("/") + "/"):
             print(f"Refusing sync into frozen raw archive `{frozen}`.", file=sys.stderr)
             return 1
+    if PROFILE.enforce_write_boundary and dst_node is None:
+        ws_str = str(PROFILE.workspace_root)
+        dst_res = str(Path(dst_path).expanduser().resolve(strict=False))
+        if not (dst_res == ws_str or dst_res.startswith(ws_str.rstrip("/") + "/")):
+            print(f"Refusing sync outside isolated workspace `{ws_str}` (`{dst_res}`).", file=sys.stderr)
+            return 1
     if src_node and dst_node and src_node != local_node_name() and dst_node != local_node_name():
-        print("At least one endpoint of `sync` should be the current node (or use shared NAS).", file=sys.stderr)
+        print("At least one endpoint of `sync` should be the current node (or use shared Lustre/NAS).", file=sys.stderr)
         return 1
 
     here = local_node_name()
     src_arg = src_path if (src_node is None or src_node == here) else f"{NODES[src_node]['user']}@{NODES[src_node]['ip']}:{src_path}"
     dst_arg = dst_path if (dst_node is None or dst_node == here) else f"{NODES[dst_node]['user']}@{NODES[dst_node]['ip']}:{dst_path}"
 
-    ssh_transport = "ssh -T -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new"
+    ssh_cfg_opt = f" -F {shlex.quote(str(PROFILE.agy_home / '.ssh/config'))}" if (PROFILE.isolated_mode and (PROFILE.agy_home / ".ssh/config").is_file()) else ""
+    ssh_transport = f"ssh -T -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new{ssh_cfg_opt}"
     rsync_cmd = ["rsync", "-az", "--partial", "--info=stats2", "-e", ssh_transport]
     if args.dry_run:
         rsync_cmd.append("--dry-run")
@@ -615,30 +1139,60 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     default_nodes = ",".join(NODES.keys())
-    p = argparse.ArgumentParser(description="Zero-echo multi-node GPU, storage, and job controller for Auto Research")
+    default_part = str(SCHED_CFG.get("default_partition") or "temp")
+    p = argparse.ArgumentParser(description="Zero-echo multi-node GPU, Slurm, Lustre/RAM-disk & job controller for Auto Research")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
-    s_st = sub.add_parser("status", help="Inspect live GPUs, standby/excluded GPUs, and disk space across nodes")
+    s_st = sub.add_parser("status", help="Inspect Slurm partitions/jobs, live allocated GPUs, and Lustre/local disk space")
     s_st.add_argument("--nodes", default=default_nodes)
     s_st.add_argument("--json", action="store_true")
     s_st.set_defaults(func=cmd_status)
 
-    s_rec = sub.add_parser("recommend-gpus", help="Pick claimable/idle non-production GPUs with sufficient local disk space")
+    s_rec = sub.add_parser("recommend-gpus", help="Recommend Slurm partition/allocation or claimable SSH node GPUs")
     s_rec.add_argument("--count", type=int, default=1)
     s_rec.add_argument("--min-free-gb", type=int, default=50)
     s_rec.add_argument("--prefer", default=default_nodes)
     s_rec.set_defaults(func=cmd_recommend_gpus)
 
-    s_ex = sub.add_parser("exec", help="Execute a command synchronously on a target node")
-    s_ex.add_argument("--node", required=True, choices=list(NODES))
+    s_ss = sub.add_parser("slurm-submit", help="Generate and submit an isolated, RAM-disk-accelerated Slurm GPU job")
+    s_ss.add_argument("--name", required=True, help=f"Short experiment job name (auto-prefixed with `{JOB_PREFIX}`)")
+    s_ss.add_argument("--workdir", required=True, help="Experiment directory on shared Lustre")
+    s_ss.add_argument("--cmd", required=True, help="Training or evaluation command to execute")
+    s_ss.add_argument("--partition", default=default_part, help=f"Slurm partition (default: {default_part})")
+    s_ss.add_argument("--nodelist", default=None, help="Optional target compute node (e.g. gpu08)")
+    s_ss.add_argument("--time", default="", help="Walltime HH:MM:SS (defaults to partition max_wall)")
+    s_ss.add_argument("--gpus", default="", help="Optional CUDA_VISIBLE_DEVICES slice inside node, e.g. '0,1,2,3'")
+    s_ss.add_argument("--gres", default="", help="Optional Slurm --gres spec if required by partition")
+    s_ss.add_argument("--cpus-per-task", type=int, default=16)
+    s_ss.add_argument("--exclusive", action="store_true", help="Request exclusive whole-node allocation")
+    s_ss.add_argument("--dependency", default="", help="Optional Slurm dependency (e.g. afterany:117098 for 2h chaining)")
+    s_ss.add_argument("--signal", default="B:USR1@300", help="Pre-timeout checkpoint signal (default: B:USR1@300)")
+    s_ss.add_argument("--no-toolchain", action="store_true", help="Skip sourcing configured toolchain_init_script")
+    s_ss.add_argument("--dry-run", action="store_true", help="Write .sbatch script and print metadata without calling sbatch")
+    s_ss.set_defaults(func=cmd_slurm_submit)
+
+    s_sc = sub.add_parser("slurm-check", help="Check Slurm job state (`squeue`/`sacct`), live GPUs, and Lustre log tails")
+    s_sc.add_argument("--job-id", required=True)
+    s_sc.add_argument("--workdir", default="")
+    s_sc.add_argument("--log", default="")
+    s_sc.add_argument("--tail", type=int, default=40)
+    s_sc.add_argument("--probe-gpus", action="store_true", help="SSH to allocated node (if RUNNING) to query live nvidia-smi")
+    s_sc.set_defaults(func=cmd_slurm_check)
+
+    s_sk = sub.add_parser("slurm-cancel", help="Cancel a Slurm job ONLY after verifying it belongs to our isolated workspace")
+    s_sk.add_argument("--job-id", required=True)
+    s_sk.set_defaults(func=cmd_slurm_cancel)
+
+    s_ex = sub.add_parser("exec", help="Execute a command synchronously on a target node (or allocated Slurm node)")
+    s_ex.add_argument("--node", required=True)
     s_ex.add_argument("--cmd", required=True)
     s_ex.add_argument("--cwd", default="")
     s_ex.add_argument("--gpus", default=None, help="Optional physical GPU IDs, e.g. '7' or '2,3'")
     s_ex.add_argument("--timeout", type=int, default=600)
     s_ex.set_defaults(func=cmd_exec)
 
-    s_bg = sub.add_parser("launch-bg", help="Launch a detached background GPU job on a target node")
-    s_bg.add_argument("--node", required=True, choices=list(NODES))
+    s_bg = sub.add_parser("launch-bg", help="Launch a detached background GPU job on a target SSH node")
+    s_bg.add_argument("--node", required=True)
     s_bg.add_argument("--gpus", required=True, help="Physical GPU indices (`CUDA_DEVICE_ORDER=PCI_BUS_ID`), e.g. '7'")
     s_bg.add_argument("--workdir", required=True)
     s_bg.add_argument("--log", required=True)
@@ -647,7 +1201,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_bg.set_defaults(func=cmd_launch_bg)
 
     s_ck = sub.add_parser("check-job", help="Check whether a background PID on a target node is running and tail its log")
-    s_ck.add_argument("--node", required=True, choices=list(NODES))
+    s_ck.add_argument("--node", required=True)
     s_ck.add_argument("--pid", type=int, required=True)
     s_ck.add_argument("--log", default="")
     s_ck.add_argument("--tail", type=int, default=40)

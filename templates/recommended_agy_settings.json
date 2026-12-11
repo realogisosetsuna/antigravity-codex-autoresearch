@@ -14,7 +14,7 @@
       "command(scp)",
       "command(git)",
       "command(uv)",
-      "mcp(auto-research-codex/*)"
+      "mcp(astra/*)"
     ],
     "deny": [
       "command(sudo)",

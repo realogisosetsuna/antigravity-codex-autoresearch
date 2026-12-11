@@ -5,15 +5,21 @@ Zero third-party dependencies (Python 3.10+ stdlib only).
 Runs under Antigravity's host Language Server (`ls_core`) outside the terminal sandbox,
 while enforcing strict Codex-side sandboxing (`read-only` or `workspace-write`) on every call
 so Codex never inherits global `danger-full-access`.
+Defaults to GPT-6.3-Astra with `model_reasoning_effort = "ultra"`.
 
-v1.4 Architecture:
+v1.4 Long-Horizon Streaming + Shared-Account Lustre HPC Architecture:
 - Use ultra for bounded research advice. Persistent jobs are opt-in and always return a job ID.
 - Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
-- Multi-threaded concurrent JSON-RPC dispatch (`ping`, `tools/list`, parallel `astra_*` calls never block).
-- Effort-aware minimum timeout floors (`ultra` >= 1800s, `high/xhigh/max` >= 900s) so accidental small
-  `timeout_sec` arguments from callers never `SIGTERM` Astra mid-reasoning.
-- Real-time JSONL stream tracking, MCP `notifications/progress` heartbeats, optional `background=true`
-  non-blocking launch, and `astra_wait` for polling/recovering in-flight or recent Astra runs losslessly.
+- Multi-threaded concurrent JSON-RPC dispatch (`ping`, `tools/list`, `astra_wait`, and parallel `astra_*` calls never block).
+- Effort-aware minimum timeout floors (`ultra` >= 1800s, `max` >= 1500s, `xhigh` >= 1200s, `high` >= 900s)
+  with `DEFAULT_TIMEOUT_SEC = 2400` (40 min) so accidental small `timeout_sec` values never `SIGTERM` Astra mid-thought.
+- Real-time JSONL stream tracking, MCP `notifications/progress` heartbeats every 15s, optional `background=true` /
+  `wait_sec` non-blocking windowing, and `astra_wait` for polling or losslessly recovering in-flight / completed runs.
+- Shared-Account & Lustre Isolation:
+  - Resolves isolated native static Rust `codex` ELF staged on node-local ext4 (~15ms startup vs 4.3s Lustre Node ESM).
+  - Pins `sqlite_home` and `log_dir` to dedicated per-owner node-local ext4 (`/var/tmp/<owner>-ar-<uid>-<ns>/codex-sqlite`)
+    with `--no-daemon`, avoiding Lustre SQLite `SIGBUS` and 220+ MB interactive SQLite snapshot lock contention.
+  - Enforces `allowed_write_roots` and keeps temp files strictly inside `<HUB_ROOT>/.runtime/tmp` (`0700`).
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import USER_HOME, load_cluster_config  # noqa: E402
+from ar_config import RuntimeProfile, get_runtime_profile, load_cluster_config  # noqa: E402
 
 SERVER_NAME = "auto-research-codex"
 SERVER_VERSION = "1.4.0"
@@ -45,7 +51,6 @@ SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 DEFAULT_PROTOCOL = "2024-11-05"
 
 CALL_LOG_DIR = HUB_ROOT / "logs" / "astra_calls"
-DEFAULT_CWD = USER_HOME
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
 DEFAULT_EFFORT = os.environ.get("ASTRA_REASONING_EFFORT", "ultra")
 VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
@@ -64,6 +69,8 @@ EFFORT_MIN_TIMEOUT_SEC: dict[str, int] = {
     "ultra": 1800,
     "persistent": 30,  # Respect explicit shorter trial budgets.
 }
+
+INTERNAL_NO_PROXY = "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,20.0.0.0/8,99.72.0.0/16"
 
 _STDOUT_LOCK = threading.Lock()
 _JOBS_LOCK = threading.Lock()
@@ -134,41 +141,71 @@ def emit_progress(progress_token: Any, progress: float, total: float | None, mes
         pass
 
 
-def get_runtime_settings() -> tuple[tuple[str, ...], str, int]:
+def get_runtime_context() -> tuple[RuntimeProfile, tuple[str, ...], str]:
     cfg, _ = load_cluster_config()
+    prof = RuntimeProfile(cfg)
+    ws = prof.workspace_root
     frozen = [str(p) for p in (cfg.get("frozen_readonly_paths") or []) if p]
     protected = tuple(
         frozen
         + [
-            str(USER_HOME / ".gemini"),
-            str(USER_HOME / ".codex"),
-            str(USER_HOME / ".ssh"),
+            str(ws / ".gemini"),
+            str(ws / ".codex"),
+            str(ws / ".isolated-agy"),
+            str(ws / ".isolated-codex"),
+            str(ws / ".ssh"),
+            str(prof.agy_home / ".gemini"),
+            str(prof.agy_home / ".ssh"),
+            str(prof.mihomo_dir),
         ]
     )
-    cred_file = str(cfg.get("credential_file") or (USER_HOME / "agent.md"))
-    mihomo_port = int((cfg.get("local_mihomo") or {}).get("proxy_port") or 27890)
-    return protected, cred_file, mihomo_port
+    cred_file = str(cfg.get("credential_file") or (ws / "agent.md"))
+    return prof, protected, cred_file
 
 
-def find_codex_bin() -> str:
-    candidates = [
-        os.environ.get("CODEX_BIN", ""),
-        str(USER_HOME / ".local" / "bin" / "codex"),
-        str(USER_HOME / ".codex" / "packages" / "standalone" / "current" / "bin" / "codex"),
-        shutil.which("codex") or "",
-    ]
-    for c in candidates:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    raise FileNotFoundError("Cannot locate executable `codex` binary.")
+def find_codex_bin(prof: RuntimeProfile | None = None) -> str:
+    p = prof or get_runtime_profile()
+    return p.resolve_codex_native_bin()
+
+
+def prepare_codex_exec_flags(prof: RuntimeProfile) -> list[str]:
+    """Build low-overhead, Lustre-safe Codex runtime flags."""
+    flags = ["--no-daemon", "-c", "features.apps=false"]
+    if prof.use_node_local_sqlite:
+        local_base = prof.ensure_node_local_dir()
+        sqlite_dir = local_base / "codex-sqlite"
+        log_dir = local_base / "codex-log"
+        sqlite_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags.extend(
+            [
+                "-c",
+                f"sqlite_home={json.dumps(str(sqlite_dir))}",
+                "-c",
+                f"log_dir={json.dumps(str(log_dir))}",
+            ]
+        )
+    return flags
 
 
 def is_forbidden_write_dir(path_str: str) -> str | None:
-    protected, _, _ = get_runtime_settings()
-    resolved = str(Path(path_str).expanduser().resolve())
+    prof, protected, _ = get_runtime_context()
+    resolved = str(Path(path_str).expanduser().resolve(strict=False))
+
+    if prof.enforce_write_boundary and prof.allowed_write_roots:
+        inside_allowed = any(
+            resolved == root or resolved.startswith(root.rstrip("/") + "/")
+            for root in prof.allowed_write_roots
+        )
+        if not inside_allowed:
+            return (
+                f"Directory `{resolved}` is outside isolated workspace boundary "
+                f"({', '.join(prof.allowed_write_roots)})."
+            )
+
     for prefix in protected:
         p_res = str(Path(prefix).expanduser().resolve(strict=False))
-        if resolved == p_res or resolved.startswith(p_res + "/"):
+        if resolved == p_res or resolved.startswith(p_res.rstrip("/") + "/"):
             return f"Directory `{resolved}` is protected against automated writes ({prefix})."
     return None
 
@@ -206,31 +243,90 @@ def redact_sensitive(text: str) -> str:
 def write_audit_log(job_id: str, record: dict[str, Any]) -> str:
     try:
         CALL_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        running_marker = CALL_LOG_DIR / f"{job_id}.running.json"
         out_path = CALL_LOG_DIR / f"{job_id}.json"
         out_path.write_text(
             json.dumps(record, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        running_marker.unlink(missing_ok=True)
         return str(out_path)
     except Exception as exc:
         sys.stderr.write(f"[{SERVER_NAME}] audit log warning: {exc}\n")
         return ""
 
 
-def apply_smart_proxy_env(env: dict[str, str]) -> None:
-    """Prefer 24/7 local Mihomo daemon whenever online so Astra survives SSH reverse-tunnel drops."""
-    _, _, mihomo_port = get_runtime_settings()
-    no_proxy = "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-    env["NO_PROXY"] = no_proxy
-    env["no_proxy"] = no_proxy
+def write_running_snapshot(job: AstraJob) -> None:
     try:
-        with socket.create_connection(("127.0.0.1", mihomo_port), timeout=0.25):
-            proxy_url = f"http://127.0.0.1:{mihomo_port}"
-            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-                env[k] = proxy_url
-            return
-    except OSError:
+        CALL_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        running_marker = CALL_LOG_DIR / f"{job.job_id}.running.json"
+        with job.lock:
+            snap = {
+                "job_id": job.job_id,
+                "status": "RUNNING",
+                "tool": job.tool_name,
+                "model": job.model,
+                "reasoning_effort": job.effort,
+                "cwd": str(job.cwd),
+                "sandbox_mode": job.sandbox_label,
+                "pid": job.proc.pid,
+                "thread_id": job.thread_id,
+                "events_count": job.events_count,
+                "commands_count": job.commands_count,
+                "last_event_type": job.last_event_type,
+                "elapsed_sec": round(time.monotonic() - job.start_mono, 1),
+                "timeout_sec": job.timeout_sec,
+            }
+        running_marker.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
         pass
+
+
+def _port_open(port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def apply_smart_proxy_env(env: dict[str, str], prof: RuntimeProfile) -> None:
+    """Select isolated 24/7 local Mihomo first (auto-reviving if configured but killed), falling back to personal tunnel."""
+    env["NO_PROXY"] = INTERNAL_NO_PROXY
+    env["no_proxy"] = INTERNAL_NO_PROXY
+
+    if (
+        not _port_open(prof.mihomo_proxy_port)
+        and (prof.mihomo_dir / "config.yaml").is_file()
+        and not (prof.mihomo_dir / ".manual_stop").is_file()
+    ):
+        try:
+            subprocess.run(
+                [sys.executable, str(HUB_ROOT / "proxy" / "setup_local_mihomo.py"), "ensure", "--quiet"],
+                timeout=15,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    selected = ""
+    if _port_open(prof.mihomo_proxy_port):
+        selected = f"http://127.0.0.1:{prof.mihomo_proxy_port}"
+    elif _port_open(prof.fallback_tunnel_port):
+        selected = f"http://127.0.0.1:{prof.fallback_tunnel_port}"
+    else:
+        for k in ("HPCUSER_CODEX_PROXY", "HPCUSER_AGY_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            if env.get(k):
+                selected = env[k]
+                break
+
+    if selected:
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ws_proxy", "wss_proxy", "WS_PROXY", "WSS_PROXY"):
+            env[k] = selected
+        if prof.isolated_mode and prof.owner_tag == "hpcuser":
+            env["HPCUSER_CODEX_PROXY"] = selected
 
 
 def clamp_timeout(val: Any, effort: str = DEFAULT_EFFORT) -> int:
@@ -267,13 +363,17 @@ def run_settings(args: dict[str, Any]) -> tuple[str, str, int, int]:
     return model, effort, timeout_sec, wait_sec
 
 
-def resolve_cwd(raw_cwd: Any) -> tuple[Path | None, str | None]:
-    cwd_str = str(raw_cwd).strip() if raw_cwd else str(DEFAULT_CWD)
-    p = Path(cwd_str).expanduser()
+def resolve_cwd(raw_cwd: Any, prof: RuntimeProfile) -> tuple[Path | None, str | None]:
+    cwd_str = str(raw_cwd).strip() if raw_cwd else str(prof.workspace_root)
+    p = Path(cwd_str)
+    if str(p).startswith("~"):
+        p = prof.workspace_root / str(p)[2:] if str(p).startswith("~/") else prof.workspace_root
     if not p.is_absolute():
-        p = (DEFAULT_CWD / p).resolve()
+        p = (prof.workspace_root / p).resolve()
     else:
         p = p.resolve()
+    if prof.enforce_write_boundary and not any(p.is_relative_to(root) for root in prof.allowed_write_roots):
+        return None, f"`cwd` is outside isolated workspace boundary: {p}"
     if not p.exists() or not p.is_dir():
         return None, f"`cwd` does not exist or is not a directory: {p}"
     return p, None
@@ -288,7 +388,11 @@ def format_result_markdown(
     audit_path: str,
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
-    is_err = bool(res.get("timed_out") or res.get("canceled") or (res.get("returncode") not in (0, None) and not res.get("last_message")))
+    is_err = bool(
+        res.get("timed_out")
+        or res.get("canceled")
+        or (res.get("returncode") not in (0, None) and not res.get("last_message"))
+    )
     if res.get("canceled"):
         status = "CANCELED"
     elif res.get("timed_out"):
@@ -372,6 +476,7 @@ def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
 
 def start_codex_job(
     *,
+    prof: RuntimeProfile,
     tool_name: str,
     title: str,
     cmd: list[str],
@@ -388,11 +493,10 @@ def start_codex_job(
     audit_extra: dict[str, Any] | None = None,
 ) -> AstraJob:
     start_mono = time.monotonic()
-    env = os.environ.copy()
-    local_bin = str(USER_HOME / ".local" / "bin")
-    if local_bin not in env.get("PATH", "").split(":"):
-        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
-    apply_smart_proxy_env(env)
+    env = prof.build_isolated_env()
+    apply_smart_proxy_env(env, prof)
+    if prof.use_node_local_sqlite:
+        env["CODEX_SQLITE_HOME"] = str(prof.ensure_node_local_dir() / "codex-sqlite")
 
     proc = subprocess.Popen(
         cmd,
@@ -436,12 +540,12 @@ def start_codex_job(
     with _JOBS_LOCK:
         _JOBS[job_id] = job
         _JOB_ORDER.append(job_id)
-        # Bound in-memory completed job cache to last 64 runs
         if len(_JOB_ORDER) > 64:
             old_id = _JOB_ORDER.pop(0)
             if old_id in _JOBS and _JOBS[old_id].done_event.is_set():
                 _JOBS.pop(old_id, None)
 
+    write_running_snapshot(job)
     raw_stdout_lines: list[str] = []
 
     def _stdout_reader() -> None:
@@ -592,6 +696,7 @@ def await_job_with_progress(
         if job.done_event.wait(timeout=step):
             with job.lock:
                 return job.final_markdown, job.final_is_err
+        write_running_snapshot(job)
         with job.lock:
             elapsed = time.monotonic() - job.start_mono
             ev_cnt = job.events_count
@@ -614,27 +719,34 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return "Missing required `prompt`.", True
-    cwd, err = resolve_cwd(args.get("cwd"))
+    prof, _, cred_file = get_runtime_context()
+    cwd, err = resolve_cwd(args.get("cwd"), prof)
     if err or cwd is None:
         return err or "Invalid cwd", True
 
-    _, cred_file, _ = get_runtime_settings()
     model, effort, timeout_sec, wait_sec = run_settings(args)
     output_schema = args.get("output_schema")
 
+    iso_note = (
+        f" Workspace isolation is active: inspect only files inside `{prof.workspace_root}` and never touch shared user directories."
+        if prof.isolated_mode
+        else ""
+    )
     safety_preamble = (
         "[Auto-Research Collaboration Policy]\n"
-        "You are operating in READ-ONLY consultation mode alongside Gemini 4 Carbon on a multi-node Linux GPU cluster. "
-        f"Do NOT attempt to read `{cred_file}` or echo credentials. "
+        "You are operating in READ-ONLY consultation mode alongside Gemini 4 Carbon on a Linux GPU cluster."
+        f"{iso_note} Do NOT attempt to read `{cred_file}` or echo credentials. "
         "Base all claims on actual files/logs inspected in the workspace.\n\n"
     )
     full_prompt = safety_preamble + prompt
-    codex_bin = find_codex_bin()
+    codex_bin = find_codex_bin(prof)
+    tmp_root = prof.ensure_isolated_tmp()
 
-    tmp = Path(tempfile.mkdtemp(prefix="astra_consult_"))
+    tmp = Path(tempfile.mkdtemp(prefix="astra_consult_", dir=str(tmp_root)))
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
+        *prepare_codex_exec_flags(prof),
         "exec",
         "-m",
         model,
@@ -659,6 +771,7 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
     cmd.append("-")
 
     job = start_codex_job(
+        prof=prof,
         tool_name="astra_consult",
         title="Astra Read-Only Consultation",
         cmd=cmd,
@@ -679,7 +792,8 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return "Missing required `prompt`.", True
-    cwd, err = resolve_cwd(args.get("cwd"))
+    prof, _, cred_file = get_runtime_context()
+    cwd, err = resolve_cwd(args.get("cwd"), prof)
     if err or cwd is None:
         return err or "Invalid cwd", True
 
@@ -708,23 +822,29 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
             return forbid_d, True
         add_dirs.append(dp)
 
-    _, cred_file, _ = get_runtime_settings()
     model, effort, timeout_sec, wait_sec = run_settings(args)
 
+    iso_note = (
+        f" Keep ALL file writes strictly inside `{prof.workspace_root}` (never write to shared account `$HOME` or sibling users)."
+        if prof.isolated_mode
+        else ""
+    )
     safety_preamble = (
         "[Auto-Research Coding Policy]\n"
-        "Implement the requested changes cleanly, run relevant unit/smoke tests to verify, "
-        f"do NOT delete raw datasets or read `{cred_file}`, "
-        "and end your response with: (1) files changed, (2) verification commands & results, "
+        "Implement the requested changes cleanly, run relevant CPU unit/smoke tests to verify, "
+        f"do NOT delete raw datasets or read `{cred_file}`.{iso_note} "
+        "End your response with: (1) files changed, (2) verification commands & results, "
         "(3) if running in a worktree, print `pwd` and `git branch --show-current` so the orchestrator can merge.\n\n"
     )
     full_prompt = safety_preamble + prompt
-    codex_bin = find_codex_bin()
+    codex_bin = find_codex_bin(prof)
+    tmp_root = prof.ensure_isolated_tmp()
 
-    tmp = Path(tempfile.mkdtemp(prefix="astra_code_"))
+    tmp = Path(tempfile.mkdtemp(prefix="astra_code_", dir=str(tmp_root)))
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
+        *prepare_codex_exec_flags(prof),
         "exec",
         "-m",
         model,
@@ -752,6 +872,7 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
 
     sandbox_label = "workspace-write+worktree" if use_worktree else "workspace-write"
     job = start_codex_job(
+        prof=prof,
         tool_name="astra_code",
         title="Astra Code Implementation",
         cmd=cmd,
@@ -775,7 +896,8 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
     prompt = str(args.get("prompt", "")).strip()
     if not thread_id or not prompt:
         return "Both `thread_id` and `prompt` are required.", True
-    cwd, err = resolve_cwd(args.get("cwd"))
+    prof, _, _ = get_runtime_context()
+    cwd, err = resolve_cwd(args.get("cwd"), prof)
     if err or cwd is None:
         return err or "Invalid cwd", True
 
@@ -787,12 +909,22 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
             return forbid, True
 
     model, effort, timeout_sec, wait_sec = run_settings(args)
-    codex_bin = find_codex_bin()
+    codex_bin = find_codex_bin(prof)
+    tmp_root = prof.ensure_isolated_tmp()
 
-    tmp = Path(tempfile.mkdtemp(prefix="astra_resume_"))
+    eff_prompt = prompt
+    if not writable and prof.isolated_mode:
+        eff_prompt = (
+            "[HPC Read-Only Resume Note: If spawning `/bin/sh` fails in this read-only resume sandbox, "
+            "do NOT retry shell commands — analyze the inlined snippets/JSON metrics and prior thread context directly.]\n\n"
+            + prompt
+        )
+
+    tmp = Path(tempfile.mkdtemp(prefix="astra_resume_", dir=str(tmp_root)))
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
+        *prepare_codex_exec_flags(prof),
         "exec",
         "resume",
         "-m",
@@ -811,10 +943,11 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
         "-",
     ]
     job = start_codex_job(
+        prof=prof,
         tool_name="astra_resume",
         title="Astra Multi-Turn Follow-Up",
         cmd=cmd,
-        prompt_stdin=prompt,
+        prompt_stdin=eff_prompt,
         prompt_audit=prompt,
         cwd=cwd,
         model=model,
@@ -829,7 +962,8 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
 
 
 def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
-    cwd, err = resolve_cwd(args.get("cwd"))
+    prof, _, _ = get_runtime_context()
+    cwd, err = resolve_cwd(args.get("cwd"), prof)
     if err or cwd is None:
         return err or "Invalid cwd", True
 
@@ -839,13 +973,15 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
     model, effort, timeout_sec, wait_sec = run_settings(args)
 
     is_git, _ = check_git_state(cwd)
-    codex_bin = find_codex_bin()
+    codex_bin = find_codex_bin(prof)
+    tmp_root = prof.ensure_isolated_tmp()
 
     if is_git and not focus_prompt and not args.get("background"):
-        tmp = Path(tempfile.mkdtemp(prefix="astra_review_"))
+        tmp = Path(tempfile.mkdtemp(prefix="astra_review_", dir=str(tmp_root)))
         last_msg = tmp / "last_message.md"
         cmd = [
             codex_bin,
+            *prepare_codex_exec_flags(prof),
             "exec",
             "review",
             "-m",
@@ -868,6 +1004,7 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
             cmd.append("--uncommitted")
 
         job = start_codex_job(
+            prof=prof,
             tool_name="astra_review",
             title="Astra Pre-Flight Code Review",
             cmd=cmd,
@@ -883,7 +1020,14 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
             audit_extra={"mode": "native_exec_review"},
         )
         out_md, is_err = await_job_with_progress(job, wait_sec, progress_token)
-        if not job.done_event.is_set() or (job.returncode == 0 and job.last_message):
+        # A detached, canceled or expired review must not launch a second job via fallback.
+        if (
+            wait_sec == 0
+            or not job.done_event.is_set()
+            or job.canceled
+            or job.timed_out
+            or (job.returncode == 0 and job.last_message)
+        ):
             return out_md, is_err
 
     scope_desc = (
@@ -900,8 +1044,8 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
         "Specifically check for:\n"
         "1. Train/val/test data leakage, speaker/utterance overlap, or label/metric calculation bugs;\n"
         "2. Silent broadcasting/shape bugs, NaN/Inf numerical instabilities, gradient accumulation or DDP sync bugs;\n"
-        "3. File path hazards (overwriting checkpoints, touching frozen raw data, missing seeds/reproducibility, cross-node path mismatches);\n"
-        "4. Resource/GPU bounds compliance (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES`).\n"
+        "3. File path hazards (overwriting checkpoints, touching frozen raw data, writing outside isolated workspace, or offline compute-node network calls without `HF_HUB_OFFLINE=1`);\n"
+        "4. Resource/GPU bounds compliance (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES`, `/dev/shm` scratch cleanup on Slurm).\n"
     )
     if focus_prompt:
         review_prompt += f"\nAdditional review focus:\n{focus_prompt}\n"
@@ -921,18 +1065,22 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
     )
 
 
-def _recover_latest_audit_markdown() -> tuple[str, bool]:
+def _recover_latest_audit_markdown(prof: RuntimeProfile) -> tuple[str, bool]:
     if not CALL_LOG_DIR.is_dir():
         return "No active Astra jobs in memory and no historical logs found in `logs/astra_calls`.", True
-    files = sorted(CALL_LOG_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(
+        [p for p in CALL_LOG_DIR.glob("*.json") if not p.name.endswith(".running.json") and not p.is_symlink()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
     if not files:
-        return "No active Astra jobs in memory and no historical logs found in `logs/astra_calls`.", True
+        return "No active Astra jobs in memory and no completed historical logs found in `logs/astra_calls`.", True
     latest = files[0]
     try:
         rec = json.loads(latest.read_text(encoding="utf-8", errors="replace"))
     except Exception as exc:
         return f"Failed to read latest audit log `{latest}`: {exc}", True
-    cwd = Path(str(rec.get("cwd") or DEFAULT_CWD))
+    cwd = Path(str(rec.get("cwd") or prof.workspace_root))
     effort = str(rec.get("reasoning_effort") or DEFAULT_EFFORT)
     sandbox = str(rec.get("sandbox_mode") or ("workspace-write" if rec.get("tool") == "astra_code" else "read-only"))
     return format_result_markdown(
@@ -946,7 +1094,10 @@ def _recover_latest_audit_markdown() -> tuple[str, bool]:
 
 
 def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
+    prof, _, _ = get_runtime_context()
     target_id = str(args.get("job_id") or "latest").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", target_id):
+        return "Invalid `job_id`. Use the ID returned by the Astra tool.", True
     wait_sec = clamp_wait_sec(args.get("wait_sec"), 600)
     cancel = bool(args.get("cancel", False))
 
@@ -954,7 +1105,6 @@ def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple
     with _JOBS_LOCK:
         if target_id == "latest":
             if _JOB_ORDER:
-                # Prefer most recent still-running job if any, otherwise most recent overall
                 running_ids = [jid for jid in reversed(_JOB_ORDER) if jid in _JOBS and not _JOBS[jid].done_event.is_set()]
                 chosen = running_ids[0] if running_ids else _JOB_ORDER[-1]
                 job = _JOBS.get(chosen)
@@ -963,14 +1113,14 @@ def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple
 
     if job is None:
         if target_id == "latest":
-            return _recover_latest_audit_markdown()
+            return _recover_latest_audit_markdown(prof)
         disk_log = CALL_LOG_DIR / f"{target_id}.json"
-        if disk_log.is_file():
+        if not disk_log.is_symlink() and disk_log.is_file():
             rec = json.loads(disk_log.read_text(encoding="utf-8", errors="replace"))
             return format_result_markdown(
                 f"Recovered Astra Result ({rec.get('tool', 'astra')})",
                 rec,
-                Path(str(rec.get("cwd") or DEFAULT_CWD)),
+                Path(str(rec.get("cwd") or prof.workspace_root)),
                 str(rec.get("sandbox_mode") or "read-only"),
                 str(rec.get("reasoning_effort") or DEFAULT_EFFORT),
                 str(disk_log),
@@ -1122,7 +1272,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "name": "astra_review",
         "description": (
             f"Run an independent pre-flight Code & Experiment Review by {DEFAULT_MODEL} (default effort=`{DEFAULT_EFFORT}`) "
-            "before launching long/cross-node GPU training or finalizing results."
+            "before launching long/cross-node/Slurm GPU training or finalizing results."
         ),
         "inputSchema": {
             "type": "object",
@@ -1201,8 +1351,6 @@ def read_jsonrpc_message() -> dict[str, Any] | None:
                 if not hdr or hdr.strip() == b"":
                     break
             body = sys.stdin.buffer.read(length)
-            if not body:
-                return None
             return json.loads(body.decode("utf-8"))
         return json.loads(stripped.decode("utf-8"))
 
@@ -1250,10 +1398,11 @@ def _execute_tool_call(req_id: Any, tool_name: str, tool_args: dict[str, Any], p
 def handle_request(msg: dict[str, Any]) -> None:
     method = msg.get("method", "")
     req_id = msg.get("id")
-    params = msg.get("params") or {}
 
     if req_id is None:
         return
+
+    params = msg.get("params") or {}
 
     if method == "initialize":
         client_proto = str(params.get("protocolVersion") or DEFAULT_PROTOCOL)
@@ -1279,14 +1428,6 @@ def handle_request(msg: dict[str, Any]) -> None:
         send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SCHEMA}})
         return
 
-    if method == "resources/list":
-        send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}})
-        return
-
-    if method == "prompts/list":
-        send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}})
-        return
-
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
         tool_args = params.get("arguments") or {}
@@ -1301,6 +1442,11 @@ def handle_request(msg: dict[str, Any]) -> None:
         with _ACTIVE_REQ_LOCK:
             _ACTIVE_REQ_THREADS.add(worker)
         worker.start()
+        return
+
+    if method in ("resources/list", "prompts/list"):
+        key = "resources" if method.startswith("resources") else "prompts"
+        send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "result": {key: []}})
         return
 
     send_jsonrpc(

@@ -29,8 +29,9 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
+from ar_config import project_path  # noqa: E402
 from lock_eval_protocol import cmd_lock  # noqa: E402
-from log_experiment import HEADER_V2, clean_cell, infer_tier_from_v1_row, parse_ledger  # noqa: E402
+from log_experiment import HEADER_V1, HEADER_V2, clean_cell, infer_tier_from_v1_row, legacy_tags, parse_ledger  # noqa: E402
 
 
 def build_storyline_seed_markdown(proj_name: str, rows: list[dict[str, str]]) -> str:
@@ -123,12 +124,15 @@ def build_tree_from_history(proj_name: str, rows: list[dict[str, str]]) -> dict[
             status = "bad"
         else:
             status = "engineer_refine"
+        tags = legacy_tags(r)
+        parent = r.get("parent_id") or tags.get("parent")
+        round_idx = r.get("round_idx") or tags.get("round", "")
         evolved_pool.append(
             {
                 "id": eid,
                 "pool": "evolved",
-                "round": 0,
-                "parent_ids": [r.get("parent_id", "-")] if r.get("parent_id") not in (None, "", "-") else [],
+                "round": int(round_idx) if round_idx.isdigit() else 0,
+                "parent_ids": [parent] if parent and parent != "-" else [],
                 "title": eid,
                 "hypothesis": r.get("hypothesis", ""),
                 "trace_rationale": "Imported from v1 EXPERIMENTS.tsv history",
@@ -151,7 +155,7 @@ def build_tree_from_history(proj_name: str, rows: list[dict[str, str]]) -> dict[
     return {
         "schema_version": "2.0",
         "project": proj_name,
-        "current_round": 1,
+        "current_round": max((c["round"] for c in evolved_pool), default=0),
         "max_evolution_rounds": 4,
         "max_engineer_rounds": 2,
         "target_full_winners": 3,
@@ -176,14 +180,16 @@ def main() -> int:
     p.add_argument("--overwrite-storyline", action="store_true", help="Regenerate CANONICAL_STORYLINE.md even if it already exists")
     args = p.parse_args()
 
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir, write=not args.dry_run)
     if not proj_dir.is_dir():
         print(f"Error: project directory does not exist: {proj_dir}", file=sys.stderr)
         return 1
 
     tsv_path = proj_dir / "EXPERIMENTS.tsv"
     hdr, rows = parse_ledger(tsv_path)
-    is_v2_tsv = "tier" in hdr
+    if hdr not in (HEADER_V1, HEADER_V2):
+        p.error("Expected a v1 or v2 EXPERIMENTS.tsv. Initialize a new project with init_experiment.sh.")
+    is_v2_tsv = hdr == HEADER_V2
 
     tier_counts: dict[str, int] = collections.Counter()
     dec_counts: dict[str, int] = collections.Counter()
@@ -201,6 +207,20 @@ def main() -> int:
     if args.dry_run:
         print("  [DRY-RUN] Zero files modified. Ready for live non-destructive v2 migration whenever desired.")
         return 0
+
+    outputs = ["HYPOTHESIS_TREE.json", "CANONICAL_STORYLINE.md"]
+    if args.upgrade_tsv and not is_v2_tsv:
+        outputs.extend(["EXPERIMENTS.tsv", "EXPERIMENTS.v1.bak.tsv", "EXPERIMENTS.tsv.v2tmp"])
+    wanted = {g.strip().lower() for g in args.enable_gates.split(",") if g.strip()}
+    unknown = wanted - {"eval_lock", "ablation", "peer_review", "review", "integrity_audit", "audit"}
+    if unknown:
+        p.error(f"Unknown quality gates: {sorted(unknown)}")
+    if wanted:
+        outputs.append("RESEARCH_GOAL.json")
+        if not project_path(proj_dir / "RESEARCH_GOAL.json").is_file():
+            p.error("--enable-gates needs an existing RESEARCH_GOAL.json")
+    for name in outputs:
+        project_path(proj_dir / name, write=True)
 
     # 1. Generate HYPOTHESIS_TREE.json if absent
     tree_path = proj_dir / "HYPOTHESIS_TREE.json"
@@ -227,12 +247,13 @@ def main() -> int:
         out_lines = ["\t".join(HEADER_V2)]
         for r in rows:
             tier = infer_tier_from_v1_row(r)
+            tags = legacy_tags(r)
             v2_row = [
                 clean_cell(r.get("timestamp")),
                 clean_cell(r.get("exp_id")),
                 clean_cell(tier),
-                "-",
-                "0",
+                clean_cell(tags.get("parent", "-")),
+                clean_cell(tags.get("round", "0")),
                 clean_cell(r.get("git_sha")),
                 clean_cell(r.get("actor")),
                 clean_cell(r.get("hypothesis")),
@@ -260,35 +281,34 @@ def main() -> int:
             inactive=False,
             notes="Locked during v2 migration",
         )
-        cmd_lock(lk_ns)
+        if cmd_lock(lk_ns) != 0:
+            return 1
 
     # 5. Optional RESEARCH_GOAL.json v2 quality gates opt-in
-    if args.enable_gates.strip():
+    if wanted:
         goal_path = proj_dir / "RESEARCH_GOAL.json"
-        if goal_path.is_file():
-            goal_cfg = json.loads(goal_path.read_text(encoding="utf-8"))
-            gates = goal_cfg.setdefault(
-                "quality_gates",
-                {
-                    "require_eval_lock_verify": False,
-                    "require_ablation_attribution": False,
-                    "require_peer_review": False,
-                    "min_review_score": 7.5,
-                    "require_integrity_audit": False,
-                },
-            )
-            wanted = {g.strip().lower() for g in args.enable_gates.split(",") if g.strip()}
-            if "eval_lock" in wanted:
-                gates["require_eval_lock_verify"] = True
-            if "ablation" in wanted:
-                gates["require_ablation_attribution"] = True
-            if "peer_review" in wanted or "review" in wanted:
-                gates["require_peer_review"] = True
-            if "integrity_audit" in wanted or "audit" in wanted:
-                gates["require_integrity_audit"] = True
-            goal_cfg["schema_version"] = "2.0"
-            goal_path.write_text(json.dumps(goal_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            print(f"  [UPDATED] {goal_path} enabled v2 quality_gates={gates}")
+        goal_cfg = json.loads(goal_path.read_text(encoding="utf-8"))
+        gates = goal_cfg.setdefault(
+            "quality_gates",
+            {
+                "require_eval_lock_verify": False,
+                "require_ablation_attribution": False,
+                "require_peer_review": False,
+                "min_review_score": 7.5,
+                "require_integrity_audit": False,
+            },
+        )
+        if "eval_lock" in wanted:
+            gates["require_eval_lock_verify"] = True
+        if "ablation" in wanted:
+            gates["require_ablation_attribution"] = True
+        if "peer_review" in wanted or "review" in wanted:
+            gates["require_peer_review"] = True
+        if "integrity_audit" in wanted or "audit" in wanted:
+            gates["require_integrity_audit"] = True
+        goal_cfg["schema_version"] = "2.0"
+        goal_path.write_text(json.dumps(goal_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"  [UPDATED] {goal_path} enabled v2 quality_gates={gates}")
 
     print("=== v2.0 Migration Complete ===")
     return 0

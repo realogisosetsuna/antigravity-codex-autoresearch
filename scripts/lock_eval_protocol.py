@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ar_config import project_path
+
 LOCK_FILENAME = "EVAL_PROTOCOL.lock.json"
 
 
@@ -45,11 +47,22 @@ def resolve_locked_path(entry_key: str, project_dir: Path) -> Path:
 
 def verify_lock_data(project_dir: Path, lock_data: dict[str, Any]) -> tuple[bool, list[str]]:
     issues: list[str] = []
+    if not isinstance(lock_data, dict):
+        return False, ["Expected an evaluation lock object."]
     locked_files: dict[str, str] = lock_data.get("locked_files") or {}
+    if not isinstance(locked_files, dict) or not locked_files:
+        return False, ["No evaluation files are locked."]
     for key, expected_sha in sorted(locked_files.items()):
-        fp = resolve_locked_path(key, project_dir)
+        try:
+            fp = project_path(resolve_locked_path(key, project_dir))
+        except ValueError as exc:
+            issues.append(str(exc))
+            continue
         if not fp.is_file():
             issues.append(f"MISSING locked evaluation file: `{key}` ({fp})")
+            continue
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            issues.append(f"Invalid SHA-256 digest for {key}")
             continue
         actual_sha = sha256_file(fp)
         if actual_sha != expected_sha:
@@ -61,18 +74,19 @@ def verify_lock_data(project_dir: Path, lock_data: dict[str, Any]) -> tuple[bool
 
 
 def cmd_lock(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
+    proj_dir = project_path(args.project_dir)
     if not proj_dir.is_dir():
         print(f"Error: project directory not found: {proj_dir}", file=sys.stderr)
         return 1
 
-    lock_path = proj_dir / LOCK_FILENAME
+    lock_path = project_path(proj_dir / LOCK_FILENAME, write=True)
     existing: dict[str, Any] = {}
     if lock_path.is_file():
         try:
             existing = json.loads(lock_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
+        except (OSError, ValueError) as exc:
+            print(f"Cannot read existing lock: {exc}", file=sys.stderr)
+            return 1
 
     locked_files: dict[str, str] = dict(existing.get("locked_files") or {})
     for raw_f in args.files or []:
@@ -81,11 +95,16 @@ def cmd_lock(args: argparse.Namespace) -> int:
             p = (proj_dir / p).resolve()
         else:
             p = p.resolve()
+        p = project_path(p)
         if not p.is_file():
             print(f"Error: cannot lock non-existent file `{raw_f}` ({p})", file=sys.stderr)
             return 1
         key = normalize_rel_or_abs(p, proj_dir)
         locked_files[key] = sha256_file(p)
+
+    if not locked_files:
+        print("Specify evaluation scripts or split manifests with --files.", file=sys.stderr)
+        return 1
 
     payload: dict[str, Any] = {
         "schema_version": "2.0",
@@ -104,8 +123,8 @@ def cmd_lock(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    proj_dir = Path(args.project_dir).expanduser().resolve()
-    lock_path = proj_dir / LOCK_FILENAME
+    proj_dir = project_path(args.project_dir)
+    lock_path = project_path(proj_dir / LOCK_FILENAME)
     if not lock_path.is_file():
         out = {"ok": not args.require_present, "present": False, "active": False, "issues": []}
         if args.require_present:

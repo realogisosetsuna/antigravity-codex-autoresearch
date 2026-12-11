@@ -1,0 +1,92 @@
+{
+  "isolation": {
+    "enabled": true,
+    "owner_tag": "hpcuser",
+    "workspace_root": "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser",
+    "enforce_write_boundary": true,
+    "allowed_write_roots": [
+      "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser"
+    ],
+    "tmux_socket_name": "hpcuser_ar",
+    "use_node_local_sqlite": true,
+    "stage_codex_binary_to_local_disk": true,
+    "node_local_base": "/var/tmp"
+  },
+  "scheduler": {
+    "mode": "slurm",
+    "slurm_submit_policy": "allow",
+    "job_name_prefix": "hpcuser_ar_",
+    "default_partition": "temp",
+    "partitions": {
+      "temp": {
+        "nodes": "gpu08",
+        "gpus_per_node": 8,
+        "gpu_model": "NVIDIA A800 80GB PCIe",
+        "max_wall": "01:55:00",
+        "exclusive": true
+      },
+      "demo-gpu": {
+        "nodes": "gpu[01-03]",
+        "gpus_per_node": 8,
+        "gpu_model": "NVIDIA A800 80GB",
+        "max_wall": "24:00:00",
+        "exclusive": false
+      },
+      "ai": {
+        "nodes": "gpu[04-07]",
+        "gpus_per_node": 8,
+        "gpu_model": "NVIDIA A800 80GB",
+        "max_wall": "24:00:00",
+        "exclusive": false
+      }
+    },
+    "compute_nodes_offline": true,
+    "compute_ramdisk_root": "/dev/shm",
+    "toolchain_init_script": "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/.aris/activate-toolchain.sh"
+  },
+  "nodes": {
+    "login01": {
+      "ip": "127.0.0.1",
+      "role": "login_orchestrator",
+      "user": "labacct7",
+      "home": "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser",
+      "disks": [
+        "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser",
+        "/var/tmp",
+        "/dev/shm"
+      ]
+    },
+    "gpu08": {
+      "ip": "gpu08",
+      "role": "slurm_gpu_worker",
+      "user": "labacct7",
+      "home": "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser",
+      "disks": [
+        "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser",
+        "/dev/shm"
+      ]
+    }
+  },
+  "ssh_askpass_helper": "",
+  "credential_file": "",
+  "production_root": "",
+  "frozen_readonly_paths": [],
+  "production_protected_paths": [],
+  "extra_workspace_dirs": [
+    "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser"
+  ],
+  "gpu_auto_reserve": {
+    "host": "",
+    "status_file": "",
+    "control_script": "",
+    "service_name": ""
+  },
+  "local_mihomo": {
+    "daemon_mode": "supervisor",
+    "conf_dir": "/DEMOFS/sharedpool/labgroup/labacct6/hpcuser/.isolated-agy/mihomo",
+    "proxy_port": 28432,
+    "ctrl_port": 28433,
+    "fallback_tunnel_port": 18432,
+    "upstream_http_proxy": "http://192.0.2.80:3128"
+  }
+}

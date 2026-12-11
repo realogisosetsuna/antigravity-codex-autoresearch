@@ -13,9 +13,12 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from ar_config import project_path
 
 HEADER_V1 = [
     "timestamp",
@@ -87,6 +90,7 @@ def detect_git_sha(project_dir: Path) -> str:
 
 
 def parse_ledger(tsv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    tsv_path = project_path(tsv_path)
     if not tsv_path.is_file():
         return [], []
     lines = [ln for ln in tsv_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -101,7 +105,18 @@ def parse_ledger(tsv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
     return hdr, rows
 
 
+def legacy_tags(rec: dict[str, str]) -> dict[str, str]:
+    """Recover the v2 fields embedded by the 10-column compatibility writer."""
+    prefix = re.match(r"^\[([^\]]+)\]", rec.get("notes", ""))
+    if not prefix:
+        return {}
+    return dict(part.split("=", 1) for part in prefix[1].split(", ") if "=" in part)
+
+
 def infer_tier_from_v1_row(rec: dict[str, str]) -> str:
+    tier = legacy_tags(rec).get("tier")
+    if tier in VALID_TIERS:
+        return tier
     dec = rec.get("decision", "").lower()
     blob = f"{rec.get('exp_id', '')} {rec.get('hypothesis', '')} {rec.get('config_summary', '')} {rec.get('notes', '')}".lower()
     if dec == "baseline" or "baseline" in rec.get("exp_id", "").lower():
@@ -183,8 +198,8 @@ def main() -> int:
     parser.add_argument("--notes", default="-", help="Short conclusion or follow-up pointer")
     args = parser.parse_args()
 
-    proj_dir = Path(args.project_dir).expanduser().resolve()
-    tsv_path = proj_dir / "EXPERIMENTS.tsv"
+    proj_dir = project_path(args.project_dir)
+    tsv_path = project_path(proj_dir / "EXPERIMENTS.tsv", write=not (args.summary or args.show))
 
     if args.summary:
         return summarize_ledger(tsv_path)
@@ -203,10 +218,13 @@ def main() -> int:
             tsv_path.write_text("\t".join(HEADER_V2) + "\n", encoding="utf-8")
             hdr = HEADER_V2
 
+    if hdr not in (HEADER_V1, HEADER_V2):
+        parser.error("Unknown EXPERIMENTS.tsv header. Refusing to append a mismatched row.")
+
     sha = args.git_sha.strip() or detect_git_sha(proj_dir)
     ts = dt.datetime.now().isoformat(timespec="seconds")
 
-    if "tier" in hdr and len(hdr) >= 13:
+    if hdr == HEADER_V2:
         row = [
             ts,
             clean_cell(args.exp_id),
