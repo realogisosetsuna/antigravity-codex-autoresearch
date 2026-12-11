@@ -20,6 +20,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
+from research_state import mode, issues, ledger_info, read, AUDIT, snapshot
 from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import infer_tier_from_v1_row, parse_ledger  # noqa: E402
 
@@ -133,7 +134,7 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
     return unmet
 
 
-def evaluate_goal(goal_path: Path) -> str | None:
+def legacy_evaluate(goal_path: Path) -> str | None:
     cfg = json.loads(goal_path.read_text(encoding="utf-8"))
     if not cfg.get("active", False):
         return None
@@ -178,6 +179,33 @@ def evaluate_goal(goal_path: Path) -> str | None:
     )
 
 
+def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
+    project = goal_path.parent
+    cfg = read(goal_path)
+    selected = mode(project, cfg)
+    legacy = legacy_evaluate(goal_path)
+    if selected == "legacy":
+        return legacy
+    bound = cfg.get("conversation_id")
+    mismatch = bool(bound and bound != conversation_id)
+    if selected == "shadow":
+        try:
+            snapshot(project, legacy, record=True)
+        except Exception as exc:
+            log_event("shadow_error", type(exc).__name__)
+        return legacy
+    if mismatch:
+        log_event("not_owner", "No automatic handoff between conversations")
+        return None
+    if not cfg.get("active"):
+        return None
+    missing = issues(project, cfg, ledger_info(project), read(project / AUDIT, {}))
+    if missing:
+        return ("[Auto-Research] Pending verification. Reconcile the current goal and evidence before "
+                "sign-off. Do not automatically repeat training or blind evaluation. " + ", ".join(missing))
+    return legacy
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -200,7 +228,7 @@ def main() -> int:
             sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
             return 0
 
-        reason = evaluate_goal(goal_file)
+        reason = evaluate_goal(goal_file, conv_id)
         if reason:
             log_event("continue", reason)
             sys.stdout.write(json.dumps({"decision": "continue", "reason": reason}, ensure_ascii=False) + "\n")

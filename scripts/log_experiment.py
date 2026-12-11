@@ -11,6 +11,7 @@ Dual-Schema Seamless Compatibility (v1 <-> v2):
 from __future__ import annotations
 
 import argparse
+from research_state import atomic, exclusive, digest, fingerprint, save, read, state_dir, version, GOAL
 import collections
 import datetime as dt
 import subprocess
@@ -181,6 +182,10 @@ def main() -> int:
     parser.add_argument("--guardrails", default="ok", help="Guardrail / multi-dataset metrics summary")
     parser.add_argument("--decision", choices=VALID_DECISIONS, default="investigate")
     parser.add_argument("--notes", default="-", help="Short conclusion or follow-up pointer")
+    parser.add_argument("--run-id", help="Distinct execution attempt for this comparison")
+    parser.add_argument("--seed")
+    parser.add_argument("--gpu-hours", type=float)
+    parser.add_argument("--evidence-file", action="append", default=[], help="Relative metric/config/manifest file to hash")
     args = parser.parse_args()
 
     proj_dir = Path(args.project_dir).expanduser().resolve()
@@ -194,6 +199,11 @@ def main() -> int:
     if not args.exp_id or not args.hypothesis or not args.metric:
         parser.error("--exp-id, --hypothesis, and --metric are required unless --show or --summary is passed.")
 
+    with exclusive(state_dir(proj_dir) / ".ledger.lock"):
+        return append_trial(proj_dir, tsv_path, args)
+
+
+def append_trial(proj_dir, tsv_path, args):
     if not tsv_path.exists():
         tsv_path.write_text("\t".join(HEADER_V2) + "\n", encoding="utf-8")
         hdr = HEADER_V2
@@ -248,8 +258,31 @@ def main() -> int:
             clean_cell(note_str),
         ]
 
-    with tsv_path.open("a", encoding="utf-8") as f:
-        f.write("\t".join(row) + "\n")
+    if hdr not in (HEADER_V1, HEADER_V2) or len(row) != len(hdr):
+        raise ValueError("Unknown ledger format")
+    if not args.exp_id.strip() or clean_cell(args.exp_id) != args.exp_id:
+        raise ValueError("Invalid experiment ID")
+    existing = tsv_path.read_text(encoding="utf-8")
+    matches = [line.split("\t") for line in existing.splitlines() if line.split("\t")[1:2] == [args.exp_id]]
+    if matches and (len(matches) != 1 or matches[0][1:] != row[1:]):
+        raise ValueError(f"Conflicting experiment ID: {args.exp_id}")
+    files = {name: fingerprint(proj_dir / name) for name in args.evidence_file}
+    if None in files.values():
+        raise ValueError("Missing evidence file")
+    record = dict(experiment=dict(zip(hdr[1:], row[1:])), goal=version(read(proj_dir / GOAL, {})),
+                  run_id=args.run_id or args.exp_id, seed=args.seed, gpu_hours=args.gpu_hours, files=files)
+    path = state_dir(proj_dir) / "attempts" / (digest([args.exp_id,record["run_id"]]) + ".json")
+    prior = read(path)
+    if prior and prior != record:
+        raise ValueError("Attempt already registered with different evidence")
+    if not prior:
+        save(path, record)
+    if matches:
+        print(f"Already logged {args.exp_id}")
+        return 0
+    if tsv_path.is_symlink():
+        raise ValueError("Use a project with a regular ledger")
+    atomic(tsv_path, existing.rstrip("\n") + "\n" + "\t".join(row) + "\n")
 
     print(f"Logged {args.exp_id} [tier={args.tier}, decision={args.decision}] ({sha}) -> {tsv_path}")
     return 0

@@ -1,8 +1,25 @@
-# Antigravity × Codex Auto Research Hub (`v2.0` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v2.1` — ScientistTwo-Enhanced)
 
 一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
 
 ---
+
+## v2.1 兼容升级
+
+新项目使用版本化目标与严格结项检查。已有项目默认保留旧版 Stop 行为。按需在本地创建 Git 忽略的 `config/research.local.json`，键为项目真实绝对路径，值为 `legacy`、`shadow` 或 `enforce`。Shadow 模式沿用旧的 Stop 决策，仅向私有目录记录新版判断。不要直接改写历史台账。
+
+```bash
+python3 scripts/project_doctor.py --project-dir "$PROJECT"
+python3 scripts/project_doctor.py --project-dir "$PROJECT" --record
+python3 scripts/project_doctor.py --project-dir "$PROJECT" --record --decision hold --reason "missing control" --next-test "matched budget" --budget "2 GPU hours"
+python3 -m unittest discover -s tests -v
+```
+
+`--record` 生成私有交接摘要、目标历史和证据差异。状态目录由报告的 private_state 字段给出，默认为用户目录下的 `.local/state/auto-research`。目标改变时更新 `goal_version`。主体目标、约束与验收口径共同决定签核版本。不要手动编辑派生摘要。启动或恢复后核对项目与预算，记录关键判断及原因。
+
+`log_experiment.py` 支持 `--run-id`、`--seed`、`--gpu-hours` 和可重复的 `--evidence-file`。同一比较的同内容重放不重复计数，变更结果请使用独立实验 ID。私有记录保存证据摘要。历史 dirty 状态不能单独证明可复现。
+
+`integrity_audit.py` 将报告绑定至目标、台账、计划、评测锁、稿件、引用库、映射源码及 `evidence_files` 中指定的输入。只登记允许读取的文件，不登记封存数据。启用 `require_integrity_audit` 后可以按需要求 `require_alignment`、`require_online` 和 `require_reproduction`。复现要同时指定可信的 `--repro-cmd` 和目标中的 `reproduction_metrics` 数组，每项包含 file、key、expected、atol。报告验证文件数值与容差，独立语义审查仍由研究者负责。
 
 ## 核心架构设计
 

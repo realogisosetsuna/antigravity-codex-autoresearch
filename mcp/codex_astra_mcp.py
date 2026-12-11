@@ -40,7 +40,9 @@ sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import USER_HOME, load_cluster_config  # noqa: E402
 
 SERVER_NAME = "auto-research-codex"
-SERVER_VERSION = "1.4.0"
+from research_state import VERSION, private_root, mode, save, now, state_dir, read, GOAL, version
+
+SERVER_VERSION = VERSION
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 DEFAULT_PROTOCOL = "2024-11-05"
 
@@ -393,6 +395,14 @@ def start_codex_job(
     if local_bin not in env.get("PATH", "").split(":"):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
     apply_smart_proxy_env(env)
+    if prompt_stdin and (cwd / GOAL).is_file() and mode(cwd) == "enforce":
+        goal = read(cwd / GOAL)
+        status = read(state_dir(cwd) / "status.json", {})
+        context = {k:goal.get(k) for k in ("goal_version", "objective", "constraints", "current_phase")}
+        if status.get("revision") == version(goal):
+            context["decision"] = status.get("last_decision", {})
+        prompt_stdin = ("[Project context, subordinate to current instructions]\n"
+                        + json.dumps(context, ensure_ascii=False)[:5000] + "\n" + prompt_stdin)
 
     proc = subprocess.Popen(
         cmd,
@@ -1247,6 +1257,19 @@ def _execute_tool_call(req_id: Any, tool_name: str, tool_args: dict[str, Any], p
             _ACTIVE_REQ_THREADS.discard(cur)
 
 
+def record_loaded_server():
+    """A tools/list receipt proves that the actual client negotiated this release."""
+    try:
+        parent = os.getppid()
+        project = Path(f"/proc/{parent}/cwd").resolve(strict=True)
+        goal = read(project / GOAL, {})
+        receipt = dict(release=VERSION, pid=os.getpid(), client=parent, model=DEFAULT_MODEL,
+                       effort=DEFAULT_EFFORT, loaded=now(), cwd=str(project), mode=mode(project, goal))
+        save(private_root() / "servers" / f"{parent}.json", receipt)
+    except Exception as exc:
+        print(f"Unable to record server version: {type(exc).__name__}", file=sys.stderr)
+
+
 def handle_request(msg: dict[str, Any]) -> None:
     method = msg.get("method", "")
     req_id = msg.get("id")
@@ -1276,6 +1299,7 @@ def handle_request(msg: dict[str, Any]) -> None:
         return
 
     if method == "tools/list":
+        record_loaded_server()
         send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SCHEMA}})
         return
 

@@ -9,6 +9,7 @@ which is enforced both pre-execution by `hooks/pre_tool_guard.py` and post-hoc b
 from __future__ import annotations
 
 import argparse
+from research_state import save
 import datetime as dt
 import hashlib
 import json
@@ -71,8 +72,8 @@ def cmd_lock(args: argparse.Namespace) -> int:
     if lock_path.is_file():
         try:
             existing = json.loads(lock_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
+        except (OSError, ValueError):
+            raise ValueError("Cannot safely update an unreadable protocol lock")
 
     locked_files: dict[str, str] = dict(existing.get("locked_files") or {})
     for raw_f in args.files or []:
@@ -88,7 +89,8 @@ def cmd_lock(args: argparse.Namespace) -> int:
         locked_files[key] = sha256_file(p)
 
     payload: dict[str, Any] = {
-        "schema_version": "2.0",
+        **existing,
+        "schema_version": existing.get("schema_version", "2.0"),
         "active": not args.inactive,
         "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "subset_eval_cmd": args.subset_cmd if args.subset_cmd is not None else existing.get("subset_eval_cmd", ""),
@@ -98,7 +100,7 @@ def cmd_lock(args: argparse.Namespace) -> int:
         "locked_files": locked_files,
         "notes": args.notes if args.notes is not None else existing.get("notes", ""),
     }
-    lock_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    save(lock_path, payload)
     print(f"Locked {len(locked_files)} evaluation file(s) -> {lock_path} (active={payload['active']})")
     return 0
 
@@ -118,6 +120,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
     ok, issues = verify_lock_data(proj_dir, lock_data)
+    if args.require_present and (not lock_data.get("active") or not lock_data.get("locked_files")):
+        ok = False
+        issues.append("Required lock must be active and non-empty")
     res = {
         "ok": ok,
         "present": True,

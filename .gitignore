@@ -23,3 +23,5 @@ agent.md
 *.key
 .env
 .env.*
+
+/config/research.local.json

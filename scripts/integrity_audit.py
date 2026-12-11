@@ -13,6 +13,7 @@ Writes `<project_dir>/runs/integrity_audit_report.json` (read by `hooks/stop_goa
 from __future__ import annotations
 
 import argparse
+import math
 import datetime as dt
 import difflib
 import json
@@ -29,6 +30,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
+from research_state import evidence, read, save, GOAL
 from ar_config import load_cluster_config  # noqa: E402
 from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import parse_ledger  # noqa: E402
@@ -171,6 +173,8 @@ def audit_i2_spec(proj_dir: Path, require_lock: bool) -> dict[str, Any]:
     if lock_path.is_file():
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
         ok, lock_issues = verify_lock_data(proj_dir, lock_data)
+        if not lock_data.get("active") or not lock_data.get("locked_files"):
+            issues.append("Required lock must be active and non-empty")
         if not ok:
             issues.extend(lock_issues)
     elif require_lock:
@@ -196,6 +200,7 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
     inline_arxiv_ids: set[str] = set()
     for mp in manuscripts:
         if not mp.is_file():
+            issues.append(f"Missing manuscript: {mp}")
             continue
         txt = mp.read_text(encoding="utf-8", errors="replace")
         if mp.suffix == ".tex":
@@ -206,17 +211,20 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
         for am in re.finditer(r"\barXiv:(\d{4}\.\d{4,5})(?:v\d+)?\b", txt, re.I):
             inline_arxiv_ids.add(am.group(1))
 
-    if cited_keys and bib_files:
+    if cited_keys:
         missing_bib = sorted(k for k in cited_keys if k not in bib_entries)
         if missing_bib:
             issues.append(f"Undefined BibTeX citation keys in LaTeX: {missing_bib}")
 
+    attempted = 0
+    total = len(cited_keys or set(bib_entries)) + len(inline_arxiv_ids)
     verified_count = 0
     if online:
         opener = build_http_opener()
         # 1. Verify BibTeX entries (prioritize cited keys if any, else all bib entries)
         target_keys = sorted(cited_keys & set(bib_entries.keys())) if cited_keys else sorted(bib_entries.keys())
         for k in target_keys[:max_online]:
+            attempted += 1
             ent = bib_entries[k]
             ax_match = re.search(r"(\d{4}\.\d{4,5})", ent.get("eprint", "") + " " + ent.get("journal", "") + " " + ent.get("url", ""))
             try:
@@ -237,6 +245,7 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
 
         # 2. Verify inline `arXiv:XXXX.XXXXX` citations in Markdown/LaTeX
         for aid in sorted(inline_arxiv_ids)[:max_online]:
+            attempted += 1
             # Skip synthetic future benchmark IDs (>2604 if local clock is future-shifted? No, query live arXiv!)
             try:
                 ok, detail = verify_arxiv_id_online(opener, aid)
@@ -254,6 +263,9 @@ def audit_i3_references(proj_dir: Path, manuscripts: list[Path], online: bool, m
         "cited_tex_keys_count": len(cited_keys),
         "inline_arxiv_ids_count": len(inline_arxiv_ids),
         "online_verified_count": verified_count,
+        "online_attempted": attempted,
+        "total_targets": total,
+        "pending": total - verified_count,
         "issues": issues,
         "warnings": warnings,
     }
@@ -273,6 +285,8 @@ def audit_i4_method_code(proj_dir: Path, require_alignment_file: bool) -> dict[s
         return {"passed": len(issues) == 0, "alignment_file_present": False, "checked_mappings": 0, "issues": issues, "warnings": warnings}
 
     data = json.loads(align_path.read_text(encoding="utf-8"))
+    if not data.get("mappings"):
+        issues.append("Empty method-code mappings")
     if not data.get("aligned", False):
         issues.append(f"`method_code_alignment.json` reports `aligned=false`: {data.get('discrepancies')}")
     for mp in data.get("mappings") or []:
@@ -325,14 +339,46 @@ def main() -> int:
     proj_dir = Path(args.project_dir).expanduser().resolve()
     manuscripts = discover_manuscripts(proj_dir, args.manuscript)
 
+    goal = read(proj_dir / GOAL, {})
+    gates = goal.get("quality_gates", {})
+    before = evidence(proj_dir, args.manuscript)
     i1 = audit_i1_scores(proj_dir, args.repro_cmd, args.strict_clean_git)
-    i2 = audit_i2_spec(proj_dir, args.require_eval_lock)
+    # Reproduction must match a pre-registered metric, not just exit successfully.
+    checks = goal.get("reproduction_metrics", [])
+    for spec in checks:
+        try:
+            actual = float(read(proj_dir / spec["file"])[spec["key"]])
+            expected = float(spec["expected"])
+            tolerance = float(spec["atol"])
+            if not all(map(math.isfinite, (actual, expected, tolerance))) or not abs(actual-expected) <= tolerance:
+                i1["issues"].append(f"Metric outside tolerance: {spec['key']}")
+        except (TypeError, OSError, KeyError, ValueError) as exc:
+            i1["issues"].append(f"Invalid reproduction evidence: {exc}")
+    i1["passed"] = not i1["issues"]
+    i2 = audit_i2_spec(proj_dir, args.require_eval_lock or gates.get("require_eval_lock_verify", False))
     i3 = audit_i3_references(proj_dir, manuscripts, args.online, args.max_online)
     i4 = audit_i4_method_code(proj_dir, args.require_alignment_file)
 
-    overall_passed = bool(i1["passed"] and i2["passed"] and i3["passed"] and i4["passed"])
+    coverage = {
+        "reproduction": ("failed" if not i1["passed"] else "not_run" if not args.repro_cmd
+                         else "verified" if checks else "unverified"),
+        "online": ("failed" if not i3["passed"] else "not_applicable" if not i3["total_targets"]
+                   else "not_run" if not args.online else "unverified" if i3["pending"] else "verified"),
+        "alignment": ("failed" if not i4["passed"] else "verified" if i4["checked_mappings"] else "not_run"),
+        "eval_lock": "failed" if not i2["passed"] else "verified" if i2["eval_lock_present"] else "not_run",
+    }
+    after = evidence(proj_dir, args.manuscript)
+    missing = [k for k,v in coverage.items() if gates.get("require_" + k) and v != "verified"]
+    if before != after:
+        missing.append("evidence changed during audit")
+    missing.extend(f for f in goal.get("evidence_files", []) if not (proj_dir / f).is_file())
+    overall_passed = not missing and all(i["passed"] for i in (i1,i2,i3,i4))
     report = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
+        "explicit_manuscripts": args.manuscript,
+        "evidence": after,
+        "coverage": coverage,
+        "missing": missing,
         "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
         "project_dir": str(proj_dir),
         "manuscripts_checked": [str(m) for m in manuscripts],
@@ -347,7 +393,9 @@ def main() -> int:
 
     out_path = Path(args.output).resolve() if args.output else (proj_dir / "runs" / "integrity_audit_report.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    save(out_path, report)
+    if missing:
+        print("Unverified:", missing)
 
     print(f"=== CoE 4-Pillar Integrity Audit ({'PASSED' if overall_passed else 'FAILED'}) ===")
     for name, res in report["pillars"].items():
