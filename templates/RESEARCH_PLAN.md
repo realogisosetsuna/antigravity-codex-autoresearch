@@ -3,7 +3,7 @@
 - **Created**: {{CREATED_AT}}
 - **Objective**: {{OBJECTIVE}}
 - **Primary Orchestrator**: Gemini 4 Carbon (`agy`)
-- **Partner Specialist / Auditor**: GPT-6.2-Astra (`auto-research-codex` MCP)
+- **Partner Specialist / Auditor**: GPT-6.3-Astra (`auto-research-codex` MCP)
 
 ## 1. Problem Statement & Success Criteria
 - **Primary Metric**: `TODO (e.g., val_wer <= X% / macro_f1 >= Y)`

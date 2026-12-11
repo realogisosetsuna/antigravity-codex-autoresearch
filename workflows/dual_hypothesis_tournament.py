@@ -1,5 +1,5 @@
 # Antigravity Dynamic Workflow (`run_workflow` script)
-# Fan-out competing research hypotheses across isolated Carbon explorers, then cross-audit with GPT-6.2-Astra.
+# Fan-out competing research hypotheses across isolated Carbon explorers, then cross-audit with GPT-6.3-Astra.
 #
 # Invoke via `run_workflow`:
 #   ScriptPath="<auto_research_dir>/workflows/dual_hypothesis_tournament.py"
@@ -72,7 +72,7 @@ phase("Astra Cross-Review & Final Ranking")
 ranking = await agent(
     f"Project directory: `{project_dir}`\nResearch question: {question}\n"
     f"Candidate proposals JSON:\n{proposals}\n\n"
-    f"Call the `astra_consult` MCP tool (`cwd='{project_dir}'`) to get GPT-6.2-Astra's independent "
+    f"Call the `astra_consult` MCP tool (`cwd='{project_dir}'`) to get GPT-6.3-Astra's independent "
     f"ranking, blind-spot check, and data-leakage critique of these proposals, then synthesize the "
     f"winning experiment plan.",
     schema=RANKING_SCHEMA,

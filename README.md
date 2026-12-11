@@ -1,6 +1,6 @@
 # Antigravity × Codex Auto Research Hub (`v2.0` — ScientistTwo-Enhanced)
 
-一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.2-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
+一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
 
 ---
 
@@ -11,7 +11,7 @@ flowchart LR
     U["用户调研 / 计划 Markdown"] --> L["agy-research (tmux + 24/7 Sticky-JP Mihomo)"]
     L --> C["Gemini 4 Carbon (Antigravity 主控)"]
     C <-->|"多线程 Stdio MCP (60m 超时 + astra_wait)"| M["codex_astra_mcp.py"]
-    M -->|"read-only / --worktree"| A["GPT-6.2-Astra (ultra)"]
+    M -->|"read-only / --worktree"| A["GPT-6.3-Astra (ultra)"]
     C -->|"评测防篡改锁 + 安全闸门"| G["pre_tool_guard.py + EVAL_PROTOCOL.lock.json"]
     C -->|"双池进化 -> 归因消融 -> 实验型 Rebuttal"| W["Workflows (Evolution / Ablation Critic / Peer Review)"]
     C -->|"四维 CoE 终审门禁"| S["stop_goal_gate.py + integrity_audit.py"]
@@ -54,7 +54,7 @@ auto_research/
 │   ├── cluster.example.json                 # 集群节点、共享存储与自动占卡配置模板（复制为 cluster.local.json 生效）
 │   └── cluster.local.json                   # [Git 忽略] 本机/本集群私有拓扑配置
 ├── mcp/
-│   └── codex_astra_mcp.py                   # 零依赖 Stdio MCP Server（默认 gpt-6.2-astra + ultra）
+│   └── codex_astra_mcp.py                   # 零依赖 Stdio MCP Server（默认 gpt-6.3-astra + ultra）
 ├── hooks/
 │   ├── pre_tool_guard.py                    # PreToolUse 确定性安全闸门
 │   └── stop_goal_gate.py                    # Stop 目标完成度门禁（支持课题内与父目录会话自动发现）
@@ -68,7 +68,7 @@ auto_research/
 │   ├── init_experiment.sh                   # 一键初始化带 Git 首提交 + 数据盘软链 + 共享记忆总线的课题仓库
 │   ├── log_experiment.py                    # 规范化写入/查看 EXPERIMENTS.tsv 实验台账
 │   ├── sync_plugin.sh                       # 渲染本机绝对路径并校验、安装、启用 auto-research 插件
-│   └── self_check.py                        # 32 项端到端回归自检套件
+│   └── self_check.py                        # 端到端回归自检套件
 ├── templates/                               # 共享实验记忆总线模板（RESEARCH_PLAN.md / RESEARCH_GOAL.json / EXPERIMENTS.tsv / BLOCKERS.md）
 ├── workflows/
 │   └── dual_hypothesis_tournament.py        # Antigravity run_workflow 脚本：并行设计多条实验假设 + Astra Ultra 交叉评审
@@ -84,7 +84,7 @@ auto_research/
 ### 前置条件
 目标 Linux 节点已安装 Python 3.10+、`git`、`tmux`，以及：
 - **Antigravity CLI (`agy`)**：`curl -fsSL https://antigravity.google/cli/install.sh | bash`（首次运行 `agy` 完成登录，建议在 `/model` 中切换为 `Gemini 4 Carbon`）
-- **OpenAI Codex CLI (`codex`)**：安装后执行 `codex login` 完成认证
+- **OpenAI Codex CLI (`codex` 0.177.1 或更新版本)**：安装后执行 `codex login` 完成认证
 
 ### 第 1 步：拉取仓库并执行一键安装
 无论目标节点主目录在 `/home/<user>` 还是 `/mnt/workspace/<user>`，克隆到任意位置后直接运行 `./install.sh`：
@@ -98,7 +98,7 @@ cd ~/auto_research
 - 按当前节点的真实路径渲染插件的 `mcp_config.json` 与 `hooks.json`；
 - 将 `agy-research` 软链至 `~/.local/bin/agy-research`（确保 `~/.local/bin` 在 `PATH` 中），将安全配置软链至 `~/.codex/astra-{ro,code}.config.toml`；
 - 执行 `agy plugin validate --strict`、`agy plugin install`、`agy plugin enable auto-research`；
-- 运行 `scripts/self_check.py` 跑通全部 32 项本地协议与安全断言。
+- 运行 `scripts/self_check.py` 跑通全部本地协议与安全断言。
 
 ### 第 2 步（可选）：配置本机 24/7 独立代理（脱离笔记本 SSH 反向隧道）
 若节点访问 Google / OpenAI 需要代理且已放置 `~/.local/bin/mihomo`：
@@ -119,6 +119,15 @@ python3 ~/auto_research/scripts/cluster_ctl.py status
 ---
 
 ## 日常使用指南
+
+### Astra 模型与档位
+
+默认使用 `gpt-6.3-astra` 和 `ultra`。MCP 显式传递模型与档位，个人 Codex 默认值不影响此选择。直接使用 `codex -p astra-ro` 或 `codex -p astra-code` 时读取对应的独立配置。可通过 MCP 进程环境变量 `ASTRA_MODEL` 和 `ASTRA_REASONING_EFFORT` 覆盖默认值。
+
+- **疑难诊断、结果分析、归因和独立复审**使用 `ultra`。使用 `astra_resume` 续接旧线程时，新一轮也显式指定 6.3 和所选档位。
+- **可独立验收的多步任务**可显式传 `reasoning_effort="persistent"`，例如复现一个失败的 CPU 用例、修复并跑指定回归。写清尝试次数、预算和停止条件。此档自动后台运行，`timeout_sec` 默认及上限为 7200 秒，可缩短至 30 秒。普通档默认 2400 秒，上限 3600 秒。
+- **等待和恢复**时保持 MCP 进程存活，保存返回的具体 `job_id`，通过 `astra_wait(job_id="<job_id>", wait_sec=600)` 取回结果。单次等待最多 3540 秒，预留 MCP 响应时间。并行时 `latest` 可能指向另一项工作。超时或取消时的部分文本不能作为验收结论。
+- **更新已安装版本**可运行 `bash scripts/sync_plugin.sh`。已启动的 MCP 进程需要在空闲时重载（Antigravity 的 `/mcp` 中重启 Astra 服务），新会话直接加载新配置。
 
 ### 场景 A：直接把已有的调研 / 研究计划 Markdown 交给新会话自动建库开跑
 1. 启动挂在 `tmux` 里的持久会话：

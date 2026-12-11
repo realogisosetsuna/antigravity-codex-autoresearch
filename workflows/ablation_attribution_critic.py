@@ -1,7 +1,7 @@
 # Antigravity Dynamic Workflow (`run_workflow` script)
 # ScientistTwo-inspired Mandatory Attribution & Occam's-Razor Ablation Critic:
 #   - Decomposes the winning Full-Set method into single-factor Leave-One-Out ablations;
-#   - Invokes GPT-6.2-Astra (`ultra`) to audit component attribution:
+#   - Invokes GPT-6.3-Astra (`ultra`) to audit component attribution:
 #       * Prunes dead/zero-gain buzzword components (`REDUNDANT_PRUNE`)
 #       * Flags gains driven solely by generic training knobs (`CONFOUNDER_WARNING`)
 #       * Elevates verified negative ablations / trade-offs into `CANONICAL_STORYLINE.md`

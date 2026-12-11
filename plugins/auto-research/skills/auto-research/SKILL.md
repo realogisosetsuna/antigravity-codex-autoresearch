@@ -2,7 +2,7 @@
 name: auto-research
 description: >-
   End-to-end runbook for initializing, migrating, and running long-horizon autonomous research projects
-  (Auto Research v2.0, ScientistTwo-enhanced) with Gemini 4 Carbon, GPT-6.2-Astra (ultra), two-fidelity
+  (Auto Research v2.0, ScientistTwo-enhanced) with Gemini 4 Carbon, GPT-6.3-Astra (ultra), two-fidelity
   dual-pool discovery, Occam's-razor attribution ablations, simulated peer-review rebuttal loops, 4-pillar
   CoE integrity audits, and cross-node GPU scheduling. Activate when starting, resuming, migrating, or converging experiments.
 ---

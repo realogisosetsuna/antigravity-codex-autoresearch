@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 HUB = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 USER_HOME = Path.home().resolve()
@@ -91,12 +92,48 @@ def test_binaries_and_plugin() -> None:
 
 
 def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_dir: str) -> None:
-    mcp_src = MCP_SCRIPT.read_text(encoding="utf-8")
-    check('DEFAULT_EFFORT = os.environ.get("ASTRA_REASONING_EFFORT", "ultra")' in mcp_src, "MCP default reasoning_effort is ultra")
-
     sys.path.insert(0, str(HUB / "mcp"))
-    import codex_astra_mcp as mcp_mod  # noqa: E402
-    check(mcp_mod.clamp_timeout(120, "ultra") >= 1800, "clamp_timeout protects ultra calls against premature SIGTERM", str(mcp_mod.clamp_timeout(120, "ultra")))
+    # Exercise the shipped defaults even when the caller has personal overrides.
+    with patch.dict(os.environ, mock_cfg_env):
+        for key in ("ASTRA_MODEL", "ASTRA_REASONING_EFFORT", "ASTRA_ALLOW_SHORT_TIMEOUT"):
+            os.environ.pop(key, None)
+        import codex_astra_mcp as mcp_mod
+
+        check(mcp_mod.run_settings({}) == ("gpt-6.3-astra", "ultra", 2400, 2400), "MCP Astra defaults")
+        check(mcp_mod.clamp_timeout(120, "ultra") >= 1800, "Ultra timeout floor")
+        check(mcp_mod.clamp_wait_sec(7200, 0) < 3600, "MCP wait fits the transport timeout")
+        check(mcp_mod.clamp_timeout(900, "persistent") == 900, "Persistent respects a shorter budget")
+        check(mcp_mod.clamp_timeout(9000, "persistent") == 7200, "Persistent budget is bounded")
+        for profile in ("astra-ro", "astra-code"):
+            cfg = (HUB / "codex_profiles" / f"{profile}.toml").read_text()
+            check(f'model = "{mcp_mod.DEFAULT_MODEL}"' in cfg and
+                  f'model_reasoning_effort = "{mcp_mod.DEFAULT_EFFORT}"' in cfg, f"{profile} matches MCP")
+
+        # Inspect actual CLI arguments without starting Codex or consuming quota.
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(mcp_mod, "check_git_state", return_value=(True, True)), \
+                patch.object(mcp_mod, "start_codex_job") as launch, \
+                patch.object(mcp_mod, "await_job_with_progress", return_value=("pending", False)) as wait, \
+                patch.object(tempfile, "mkdtemp", return_value=tmp):
+            launch.return_value.done_event.is_set.return_value = False
+            for name, extra in (
+                ("astra_consult", {}), ("astra_code", {}), ("astra_resume", {"thread_id": "test"}),
+                ("astra_review", {}), ("astra_review", {"focus_prompt": "leakage"}),
+            ):
+                for override in ({}, {"reasoning_effort": "persistent"}):
+                    args = {"cwd": tmp, "prompt": "test", **extra, **override}
+                    mcp_mod.TOOL_HANDLERS[name](args)
+                    call = launch.call_args.kwargs
+                    cmd = call["cmd"]
+                    effort = override.get("reasoning_effort", "ultra")
+                    check(
+                        cmd[cmd.index("-m") + 1] == "gpt-6.3-astra"
+                        and f'model_reasoning_effort="{effort}"' in cmd
+                        and call["timeout_sec"] == (7200 if override else 2400)
+                        and wait.call_args.args[1] == (0 if override else 2400)
+                        and call["sandbox_label"] == ("workspace-write+worktree" if name == "astra_code" else "read-only"),
+                        f"{name} via {call['tool_name']} uses 6.3 {effort} with correct wait and sandbox",
+                    )
 
     requests = [
         {
@@ -124,6 +161,8 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
     stdin_data = "\n".join(json.dumps(r) for r in requests) + "\n"
     env = os.environ.copy()
     env.update(mock_cfg_env)
+    env.pop("ASTRA_MODEL", None)
+    env.pop("ASTRA_REASONING_EFFORT", None)
     proc = subprocess.run(
         [PYTHON_BIN, "-u", str(MCP_SCRIPT)],
         input=stdin_data,
@@ -146,8 +185,9 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
     for t in tools:
         if t["name"] == "astra_wait":
             continue
-        eff_enum = t["inputSchema"]["properties"]["reasoning_effort"]["enum"]
-        check("ultra" in eff_enum, f"{t['name']} supports reasoning_effort=ultra")
+        effort_schema = t["inputSchema"]["properties"]["reasoning_effort"]
+        check(effort_schema["default"] == "ultra" and {"ultra", "persistent"} <= set(effort_schema["enum"])
+              and "gpt-6.3-astra" in t["description"], f"{t['name']} advertises 6.3 Ultra + Persistent")
     check(by_id[3]["result"]["isError"] is True, "MCP blocks writes to configured frozen_readonly_paths")
 
 

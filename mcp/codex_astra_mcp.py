@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Stdio MCP Server bridging Antigravity (Gemini 4 Carbon) to OpenAI Codex CLI (GPT-6.2-Astra).
+"""Stdio MCP Server bridging Antigravity (Gemini 4 Carbon) to OpenAI Codex CLI (GPT-6.3-Astra).
 
 Zero third-party dependencies (Python 3.10+ stdlib only).
 Runs under Antigravity's host Language Server (`ls_core`) outside the terminal sandbox,
 while enforcing strict Codex-side sandboxing (`read-only` or `workspace-write`) on every call
 so Codex never inherits global `danger-full-access`.
 
-v1.3 Architecture Upgrades:
+v1.4 Architecture:
+- Use ultra for bounded research advice. Persistent jobs are opt-in and always return a job ID.
 - Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
 - Multi-threaded concurrent JSON-RPC dispatch (`ping`, `tools/list`, parallel `astra_*` calls never block).
 - Effort-aware minimum timeout floors (`ultra` >= 1800s, `high/xhigh/max` >= 900s) so accidental small
@@ -39,17 +40,20 @@ sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import USER_HOME, load_cluster_config  # noqa: E402
 
 SERVER_NAME = "auto-research-codex"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 DEFAULT_PROTOCOL = "2024-11-05"
 
 CALL_LOG_DIR = HUB_ROOT / "logs" / "astra_calls"
 DEFAULT_CWD = USER_HOME
-DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra")
+DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
 DEFAULT_EFFORT = os.environ.get("ASTRA_REASONING_EFFORT", "ultra")
-VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"]
+VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
 DEFAULT_TIMEOUT_SEC = 2400
 MAX_TIMEOUT_SEC = 3600
+# A Codex process may outlive one MCP request. Leave time to return the job ID.
+MAX_WAIT_SEC = 3540
+PERSISTENT_TIMEOUT_SEC = 7200
 
 EFFORT_MIN_TIMEOUT_SEC: dict[str, int] = {
     "low": 300,
@@ -58,6 +62,7 @@ EFFORT_MIN_TIMEOUT_SEC: dict[str, int] = {
     "xhigh": 1200,
     "max": 1500,
     "ultra": 1800,
+    "persistent": 30,  # Respect explicit shorter trial budgets.
 }
 
 _STDOUT_LOCK = threading.Lock()
@@ -228,27 +233,38 @@ def apply_smart_proxy_env(env: dict[str, str]) -> None:
         pass
 
 
-def clamp_timeout(val: Any, effort: str = "ultra") -> int:
+def clamp_timeout(val: Any, effort: str = DEFAULT_EFFORT) -> int:
     """Clamp wall-clock timeout while preventing accidental short timeouts on high/ultra reasoning."""
     allow_short = os.environ.get("ASTRA_ALLOW_SHORT_TIMEOUT") == "1"
     floor = 30 if allow_short else EFFORT_MIN_TIMEOUT_SEC.get(effort, 900)
-    if val is None:
-        return max(floor, DEFAULT_TIMEOUT_SEC)
+    default, cap = DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT_SEC
+    if effort == "persistent":
+        default = cap = PERSISTENT_TIMEOUT_SEC
     try:
         t = int(val)
     except (TypeError, ValueError):
-        return max(floor, DEFAULT_TIMEOUT_SEC)
-    return max(floor, min(MAX_TIMEOUT_SEC, t))
+        t = default
+    return max(floor, min(cap, t))
 
 
 def clamp_wait_sec(val: Any, fallback: int) -> int:
-    if val is None:
-        return fallback
     try:
         w = int(val)
     except (TypeError, ValueError):
-        return fallback
-    return max(0, min(MAX_TIMEOUT_SEC, w))
+        w = fallback
+    return max(0, min(MAX_WAIT_SEC, w))
+
+
+def run_settings(args: dict[str, Any]) -> tuple[str, str, int, int]:
+    """Resolve CLI overrides and independent process and RPC time budgets."""
+    model = str(args.get("model") or DEFAULT_MODEL).strip()
+    effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
+    if effort not in VALID_EFFORTS:
+        raise ValueError(f"Unsupported reasoning_effort: {effort!r}")
+    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
+    background = effort == "persistent" or args.get("background", False)
+    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
+    return model, effort, timeout_sec, wait_sec
 
 
 def resolve_cwd(raw_cwd: Any) -> tuple[Path | None, str | None]:
@@ -287,6 +303,8 @@ def format_result_markdown(
         f"- **status**: `{status}` (`{res.get('elapsed_sec')}s`, effort=`{effort}`, sandbox=`{sandbox_mode}`)",
         f"- **cwd**: `{cwd}`",
     ]
+    if res.get("model"):
+        header_lines.append(f"- **model**: `{res['model']}`")
     if res.get("job_id"):
         header_lines.append(f"- **job_id**: `{res['job_id']}`")
     if res.get("thread_id"):
@@ -329,7 +347,7 @@ def format_running_markdown(job: AstraJob) -> str:
         lines.append(f"- **thread_id**: `{tid}`")
     lines.append("---")
     lines.append(
-        "GPT-6.2-Astra is actively analyzing/executing in the background (NOT stuck). "
+        f"`{job.model}` is running in the background. "
         f"Call `astra_wait({{\"job_id\": \"{job.job_id}\", \"wait_sec\": 600}})` to await completion and retrieve the full response."
     )
     if partial_msg:
@@ -512,6 +530,9 @@ def start_codex_job(
 
         res_dict = {
             "job_id": job.job_id,
+            "model": job.model,
+            "timeout_sec": job.timeout_sec,
+            "sandbox_mode": job.sandbox_label,
             "returncode": job.returncode,
             "timed_out": job.timed_out,
             "canceled": job.canceled,
@@ -525,7 +546,6 @@ def start_codex_job(
         }
         audit_record = {
             "tool": job.tool_name,
-            "model": job.model,
             "reasoning_effort": job.effort,
             "cwd": str(job.cwd),
             "prompt": job.prompt,
@@ -599,11 +619,7 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
         return err or "Invalid cwd", True
 
     _, cred_file, _ = get_runtime_settings()
-    model = str(args.get("model") or DEFAULT_MODEL).strip()
-    effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
-    background = bool(args.get("background", False))
-    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
+    model, effort, timeout_sec, wait_sec = run_settings(args)
     output_schema = args.get("output_schema")
 
     safety_preamble = (
@@ -693,11 +709,7 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
         add_dirs.append(dp)
 
     _, cred_file, _ = get_runtime_settings()
-    model = str(args.get("model") or DEFAULT_MODEL).strip()
-    effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
-    background = bool(args.get("background", False))
-    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
+    model, effort, timeout_sec, wait_sec = run_settings(args)
 
     safety_preamble = (
         "[Auto-Research Coding Policy]\n"
@@ -774,11 +786,7 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
         if forbid:
             return forbid, True
 
-    model = str(args.get("model") or DEFAULT_MODEL).strip()
-    effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
-    background = bool(args.get("background", False))
-    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
+    model, effort, timeout_sec, wait_sec = run_settings(args)
     codex_bin = find_codex_bin()
 
     tmp = Path(tempfile.mkdtemp(prefix="astra_resume_"))
@@ -828,16 +836,12 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
     base_branch = str(args.get("base_branch") or "").strip()
     commit_sha = str(args.get("commit_sha") or "").strip()
     focus_prompt = str(args.get("focus_prompt") or "").strip()
-    model = str(args.get("model") or DEFAULT_MODEL).strip()
-    effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
-    background = bool(args.get("background", False))
-    wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
+    model, effort, timeout_sec, wait_sec = run_settings(args)
 
     is_git, _ = check_git_state(cwd)
     codex_bin = find_codex_bin()
 
-    if is_git and not focus_prompt and not background:
+    if is_git and not focus_prompt and not args.get("background"):
         tmp = Path(tempfile.mkdtemp(prefix="astra_review_"))
         last_msg = tmp / "last_message.md"
         cmd = [
@@ -910,7 +914,7 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
             "model": model,
             "reasoning_effort": effort,
             "timeout_sec": timeout_sec,
-            "background": background,
+            "background": args.get("background", False),
             "wait_sec": args.get("wait_sec"),
         },
         progress_token=progress_token,
@@ -985,13 +989,39 @@ def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple
     return await_job_with_progress(job, wait_sec, progress_token)
 
 
+_EFFORT_SCHEMA = {
+    "type": "string",
+    "enum": VALID_EFFORTS,
+    "default": DEFAULT_EFFORT,
+    "description": (
+        "Use ultra for analysis, competing hypotheses and reviews, high for small checks. "
+        "Choose persistent only for multi-step work with a concrete test and stopping rule. "
+        "Persistent always returns a job_id immediately. Poll astra_wait with that ID."
+    ),
+}
+_TIMEOUT_SCHEMA = {
+    "type": "integer",
+    "description": (
+        f"Codex process budget in seconds (default {DEFAULT_TIMEOUT_SEC}, max {MAX_TIMEOUT_SEC}). "
+        f"Persistent runs in background (default and max {PERSISTENT_TIMEOUT_SEC}, min 30)."
+    ),
+}
+_BACKGROUND_SCHEMA = {
+    "type": "boolean",
+    "description": "Return a job_id immediately for astra_wait. Always enabled for persistent.",
+}
+_WAIT_SCHEMA = {
+    "type": "integer",
+    "description": f"Wait up to {MAX_WAIT_SEC}s before returning a job_id. Ignored in background.",
+}
+
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "astra_consult",
         "description": (
-            "Consult GPT-6.2-Astra (default effort=`ultra` with automatic task delegation, in strict READ-ONLY sandbox) "
+            f"Consult {DEFAULT_MODEL} (default effort=`{DEFAULT_EFFORT}` with automatic task delegation, in strict READ-ONLY sandbox) "
             "for research hypothesis critique, root-cause debugging, math/algorithm verification, or architecture advice. "
-            "Supports long-running deep reasoning (up to 60 min) as well as non-blocking `background=true` launch paired with `astra_wait`."
+            "Use `background=true` and `astra_wait` for asynchronous analysis."
         ),
         "inputSchema": {
             "type": "object",
@@ -1004,27 +1034,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Absolute path to the experiment directory for Astra to inspect.",
                 },
-                "reasoning_effort": {
-                    "type": "string",
-                    "enum": VALID_EFFORTS,
-                    "description": "Reasoning effort for Astra (default: ultra; use high for faster ~1-2 min tactical checks).",
-                },
+                "reasoning_effort": _EFFORT_SCHEMA,
                 "output_schema": {
                     "type": "object",
                     "description": "Optional JSON Schema object if you want Astra's final message to be strict JSON.",
                 },
-                "background": {
-                    "type": "boolean",
-                    "description": "If true, launch Astra in background and immediately return a `job_id` to poll via `astra_wait` (default: false).",
-                },
-                "wait_sec": {
-                    "type": "integer",
-                    "description": "Optional max seconds to wait in this call before returning a running `job_id` (leave unset to wait until completion).",
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
-                },
+                "background": _BACKGROUND_SCHEMA,
+                "wait_sec": _WAIT_SCHEMA,
+                "timeout_sec": _TIMEOUT_SCHEMA,
             },
             "required": ["prompt", "cwd"],
         },
@@ -1032,7 +1049,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "astra_code",
         "description": (
-            "Delegate complex algorithm/module implementation and unit testing to GPT-6.2-Astra (default effort=`ultra`, "
+            f"Delegate complex algorithm/module implementation and unit testing to {DEFAULT_MODEL} (default effort=`{DEFAULT_EFFORT}`, "
             "`workspace-write` sandbox with network enabled). Defaults to `use_worktree=true` so Astra edits an isolated "
             "Git worktree without colliding with your main working tree."
         ),
@@ -1060,23 +1077,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional extra directories that Astra is permitted to write to.",
                 },
-                "reasoning_effort": {
-                    "type": "string",
-                    "enum": VALID_EFFORTS,
-                    "description": "Reasoning effort for Astra (default: ultra).",
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "If true, launch Astra coding in background and return `job_id` for `astra_wait` (default: false).",
-                },
-                "wait_sec": {
-                    "type": "integer",
-                    "description": "Optional max seconds to wait in this call before returning a running `job_id`.",
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
-                },
+                "reasoning_effort": _EFFORT_SCHEMA,
+                "background": _BACKGROUND_SCHEMA,
+                "wait_sec": _WAIT_SCHEMA,
+                "timeout_sec": _TIMEOUT_SCHEMA,
             },
             "required": ["prompt", "cwd"],
         },
@@ -1084,8 +1088,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "astra_resume",
         "description": (
-            "Continue a multi-turn technical debate, debugging session, or iterative refinement with GPT-6.2-Astra "
-            "(default effort=`ultra`) using the `thread_id` returned by an earlier Astra tool call."
+            f"Continue a multi-turn technical debate, debugging session, or iterative refinement with {DEFAULT_MODEL} "
+            f"(default effort=`{DEFAULT_EFFORT}`) using the `thread_id` returned by an earlier Astra tool call."
         ),
         "inputSchema": {
             "type": "object",
@@ -1106,23 +1110,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "False (default) keeps Astra in read-only sandbox; True enables workspace-write.",
                 },
-                "reasoning_effort": {
-                    "type": "string",
-                    "enum": VALID_EFFORTS,
-                    "description": "Reasoning effort for Astra (default: ultra).",
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "If true, launch in background and return `job_id` for `astra_wait` (default: false).",
-                },
-                "wait_sec": {
-                    "type": "integer",
-                    "description": "Optional max seconds to wait in this call before returning a running `job_id`.",
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
-                },
+                "reasoning_effort": _EFFORT_SCHEMA,
+                "background": _BACKGROUND_SCHEMA,
+                "wait_sec": _WAIT_SCHEMA,
+                "timeout_sec": _TIMEOUT_SCHEMA,
             },
             "required": ["thread_id", "prompt", "cwd"],
         },
@@ -1130,7 +1121,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "astra_review",
         "description": (
-            "Run an independent pre-flight Code & Experiment Review by GPT-6.2-Astra (default effort=`ultra`) "
+            f"Run an independent pre-flight Code & Experiment Review by {DEFAULT_MODEL} (default effort=`{DEFAULT_EFFORT}`) "
             "before launching long/cross-node GPU training or finalizing results."
         ),
         "inputSchema": {
@@ -1152,23 +1143,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional custom review focus or domain-specific invariants to verify.",
                 },
-                "reasoning_effort": {
-                    "type": "string",
-                    "enum": VALID_EFFORTS,
-                    "description": "Reasoning effort for Astra (default: ultra).",
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "If true, launch review in background and return `job_id` for `astra_wait` (default: false).",
-                },
-                "wait_sec": {
-                    "type": "integer",
-                    "description": "Optional max seconds to wait in this call before returning a running `job_id`.",
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "description": "Hard wall-clock cap in seconds (default: 2400 = 40 min, max: 3600; leave unset for normal calls).",
-                },
+                "reasoning_effort": _EFFORT_SCHEMA,
+                "background": _BACKGROUND_SCHEMA,
+                "wait_sec": _WAIT_SCHEMA,
+                "timeout_sec": _TIMEOUT_SCHEMA,
             },
             "required": ["cwd"],
         },
@@ -1177,7 +1155,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "name": "astra_wait",
         "description": (
             "Wait for, inspect live JSONL progress of, or recover the result of an in-flight or recently completed "
-            "Astra job (`job_id` or `\"latest\"`). Never loses completed Astra Ultra work even if an earlier call detached."
+            "Astra job (`job_id` or `\"latest\"`). Use the exact job_id when running multiple tasks."
         ),
         "inputSchema": {
             "type": "object",

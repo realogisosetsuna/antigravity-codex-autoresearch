@@ -1,6 +1,6 @@
 # Antigravity Dynamic Workflow (`run_workflow` script)
 # ScientistTwo-inspired Cross-Family Simulated Peer-Review, Rebuttal-by-Experiment & Meta-Review Loop:
-#   - Reviewer A (GPT-6.2-Astra `ultra` via `astra_consult`): Math rigor, code-method alignment, attribution, leakage
+#   - Reviewer A (GPT-6.3-Astra `ultra` via `astra_consult`): Math rigor, code-method alignment, attribution, leakage
 #   - Reviewer B (Independent Carbon Reviewer + `search_web`): Novelty vs literature, OOD breadth, clarity & presentation
 #   - Meta-Reviewer & Rebuttal Planner: Converts empirical weaknesses into concrete GPU `rebuttal_experiments`
 #     (max 2 review rounds to avoid Goodharting) and writes `<project_dir>/runs/peer_review_report.json`.

@@ -40,7 +40,7 @@ Whether authoring a LaTeX paper (`paper/main.tex` + `paper/references.bib`) or a
 
 Run `${AUTO_RESEARCH_HOME:-$HOME/auto_research}/workflows/peer_review_rebuttal_loop.py` via `run_workflow`:
 1. **Dual-Reviewer Blind Critique** (max `2` rounds to prevent single-reviewer Goodhart overfitting):
-   - **Reviewer 1 (GPT-6.2-Astra `ultra`)**: Mathematical soundness, baseline fairness, attribution gaps, leakage risks.
+   - **Reviewer 1 (GPT-6.3-Astra `ultra`)**: Mathematical soundness, baseline fairness, attribution gaps, leakage risks.
    - **Reviewer 2 (Independent Carbon Subagent + `search_web`)**: Literature positioning, OOD breadth, narrative clarity.
 2. **Rebuttal-by-Experiment (No Text-Only Excuses)**:
    - When reviewers identify an empirical gap (score `< 7.5–8.0`), execute the generated `rebuttal_experiments` on GPU (`tier=rebuttal` in `log_experiment.py`), regenerate tables/figures programmatically, and revise the manuscript.
