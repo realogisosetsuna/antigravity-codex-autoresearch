@@ -17,6 +17,7 @@ from typing import Any
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import get_runtime_profile, project_path  # noqa: E402
+from research_state import mode, issues, ledger_info, read, AUDIT, snapshot
 from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import infer_tier_from_v1_row, parse_ledger  # noqa: E402
 
@@ -53,7 +54,7 @@ def find_goal_file(cwd: Path, workspace_paths: list[str], conversation_id: str, 
         unclaimed_active: list[Path] = []
         for gp in sorted(PROJECTS_DIR.glob("*/RESEARCH_GOAL.json")):
             try:
-                cfg = json.loads(gp.read_text(encoding="utf-8"))
+                cfg = json.loads(project_path(gp).read_text(encoding="utf-8"))
             except Exception:
                 continue
             if not cfg.get("active", False):
@@ -140,7 +141,7 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
     return unmet
 
 
-def evaluate_goal(goal_path: Path, cfg: dict[str, Any] | None = None) -> str | None:
+def legacy_evaluate(goal_path: Path, cfg: dict[str, Any] | None = None) -> str | None:
     if cfg is None:
         cfg = json.loads(project_path(goal_path).read_text(encoding="utf-8"))
     if not cfg.get("active", False):
@@ -189,6 +190,33 @@ def evaluate_goal(goal_path: Path, cfg: dict[str, Any] | None = None) -> str | N
     )
 
 
+def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
+    goal_path = project_path(goal_path)
+    project = goal_path.parent
+    cfg = read(goal_path)
+    selected = mode(project, cfg)
+    bound = str(cfg.get("conversation_id") or "").strip()
+    if bound and bound != conversation_id and (conversation_id or selected != "legacy"):
+        log_event("not_owner", "No automatic handoff between conversations")
+        return None
+    legacy = legacy_evaluate(goal_path, cfg)
+    if selected == "legacy":
+        return legacy
+    if selected == "shadow":
+        try:
+            snapshot(project, legacy, record=True)
+        except Exception as exc:
+            log_event("shadow_error", type(exc).__name__)
+        return legacy
+    if not cfg.get("active"):
+        return None
+    missing = issues(project, cfg, ledger_info(project), read(project_path(project / AUDIT), {}))
+    if missing:
+        return ("[Auto-Research] Pending verification. Reconcile the current goal and evidence before "
+                "sign-off. Do not automatically repeat training or blind evaluation. " + ", ".join(missing))
+    return legacy
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -217,9 +245,7 @@ def main() -> int:
 
         # A partial report (e.g. concurrent write) must never count as a successful audit.
         try:
-            goal = json.loads(project_path(goal_file).read_text(encoding="utf-8"))
-            bound = str(goal.get("conversation_id") or "").strip()
-            reason = None if bound and conv_id and bound != conv_id else evaluate_goal(goal_file, goal)
+            reason = evaluate_goal(goal_file, conv_id)
         except (OSError, ValueError, TypeError, AttributeError, RuntimeError, OverflowError) as exc:
             reason = f"[Auto-Research Goal Gate] Cannot verify `{goal_file}` ({exc}). Check the goal and its evidence."
         if reason:

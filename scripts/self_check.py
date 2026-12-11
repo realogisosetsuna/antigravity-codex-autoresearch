@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 HUB = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB / "scripts"))
+from research_state import VERSION
 from ar_config import RuntimeProfile, get_runtime_profile  # noqa: E402
 
 LIVE_PROFILE = get_runtime_profile()
@@ -194,7 +195,7 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "self-check", "version": "2.0.1"},
+                "clientInfo": {"name": "self-check", "version": VERSION},
             },
         },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -780,10 +781,20 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
         g2["min_full_good_experiments"] = 1
         payload = {"terminationReason": "NO_TOOL_CALL", "cwd": str(p_v2)}
         goal_p2.write_text(json.dumps(g2))
+        stale = run_json_hook(STOP_HOOK, payload, mock_cfg_env)
+        check(stale["decision"] == "continue" and "stale evidence" in stale["reason"],
+              "Changing acceptance criteria invalidates previous audit evidence")
+
+        def renew_audit():
+            subprocess.run([PYTHON_BIN, str(audit_py), "--project-dir", str(p_v2),
+                            "--require-eval-lock", "--require-alignment-file"], check=True, capture_output=True)
+
+        renew_audit()
         check(run_json_hook(STOP_HOOK, payload, mock_cfg_env)["decision"] == "continue",
               "Review score below the configured threshold blocks completion")
         g2["quality_gates"]["min_review_score"] = 7.5
         goal_p2.write_text(json.dumps(g2))
+        renew_audit()
         check(run_json_hook(STOP_HOOK, payload, mock_cfg_env)["decision"] == "stop",
               "Full winner plus all four quality gates allow completion")
         g2["min_experiments"] = 3
@@ -795,6 +806,7 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
               "Another session cannot pick up a goal bound to this research session")
         g2["min_experiments"] = 1
         goal_p2.write_text(json.dumps(g2))
+        payload["conversationId"] = "test-research"
         eval_script.write_text("print('changed after audit')\n")
         check(run_json_hook(STOP_HOOK, payload, mock_cfg_env)["decision"] == "continue",
               "Stop rechecks locked hashes even after a passing report")
@@ -837,7 +849,7 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
 
 
 def main() -> int:
-    print("=== Auto Research Infrastructure Self-Check (v2.0.1 ScientistTwo / Shared-HPC & Portable) ===")
+    print(f"=== Auto Research Infrastructure Self-Check (v{VERSION} ScientistTwo / Shared-HPC & Portable) ===")
     with tempfile.TemporaryDirectory(prefix="ar_cfg_", dir=str(TMP_BASE)) as tmp:
         tmp_path = Path(tmp)
         mock_ws = tmp_path / "hpcuser_mock_ws"
@@ -891,8 +903,8 @@ def main() -> int:
         cfg_allow = tmp_path / "cluster.allow.json"
         cfg_allow.write_text(json.dumps(allow_cfg), encoding="utf-8")
 
-        env_ask = {"AUTO_RESEARCH_CLUSTER_CONFIG": str(cfg_ask), "CODEX_BIN": LIVE_PROFILE.resolve_codex_native_bin()}
-        env_allow = {"AUTO_RESEARCH_CLUSTER_CONFIG": str(cfg_allow)}
+        env_ask = {"AR_STATE_HOME": str(mock_ws / "private"), "AUTO_RESEARCH_CLUSTER_CONFIG": str(cfg_ask), "CODEX_BIN": LIVE_PROFILE.resolve_codex_native_bin()}
+        env_allow = {"AR_STATE_HOME": str(mock_ws / "private"), "AUTO_RESEARCH_CLUSTER_CONFIG": str(cfg_allow)}
 
         test_isolation_and_binaries()
         test_mcp_protocol_and_isolation(env_ask, str(mock_raw), str(outside_dir))

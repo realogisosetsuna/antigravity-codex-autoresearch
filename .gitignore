@@ -25,6 +25,8 @@ agent.md
 .env
 .env.*
 
+/config/research.local.json
+
 # Site-specific overrides, generated reports and credential containers
 /config/*.local.*
 /config/private/

@@ -1,7 +1,7 @@
 # Agent Handoff & Shared-HPC Bootstrap Guide (`antigravity-codex-autoresearch`)
 
 > **面向当前节点（`login01` 多人共享账号隔离环境）及任意新节点上的 Antigravity 会话（Agent）**：
-> 本仓库包含完整的 **Antigravity (Gemini 4 Carbon) × OpenAI Codex (GPT-6.3-Astra `ultra`) Auto Research v2.0.1 自治科研系统**，原生支持**多人共享账号零泄漏隔离**、**无 `systemd` 用户态 24/7 Mihomo 常驻代理**、**Lustre 本地 SQLite 加速**与 **Slurm 离线 GPU 节点调度**。
+> 本仓库包含完整的 **Antigravity (Gemini 4 Carbon) × OpenAI Codex (GPT-6.3-Astra `ultra`) Auto Research 自治科研系统**，原生支持**多人共享账号零泄漏隔离**、**无 `systemd` 用户态 24/7 Mihomo 常驻代理**、**Lustre 本地 SQLite 加速**与 **Slurm 离线 GPU 节点调度**。
 
 ---
 

@@ -1,5 +1,9 @@
 {
-  "schema_version": "2.0",
+  "schema_version": "2.1",
+  "goal_version": 1,
+  "research_mode": "enforce",
+  "constraints": {},
+  "evidence_files": [],
   "project": "{{PROJECT_NAME}}",
   "objective": "{{OBJECTIVE}}",
   "conversation_id": "",

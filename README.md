@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub v2.0.1
+# Antigravity × Codex Auto Research Hub (`v2.1` — ScientistTwo-Enhanced)
 
 > **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
@@ -9,6 +9,23 @@
 > 当前节点（`login01` + `an*` 离线 A800 集群 + `labacct7` 多人共享账号 + Lustre `/DEMOFS`）的详细架构改造与性能分析见：[`docs/SHARED_NODE_ARCHITECTURE.md`](docs/SHARED_NODE_ARCHITECTURE.md)。
 
 ---
+
+## v2.1 兼容升级
+
+新项目使用版本化目标与严格结项检查。已有项目默认保留旧版 Stop 行为。按需在本地创建 Git 忽略的 `config/research.local.json`，键为项目真实绝对路径，值为 `legacy`、`shadow` 或 `enforce`。Shadow 模式沿用旧的 Stop 决策，仅向私有目录记录新版判断。不要直接改写历史台账。
+
+```bash
+python3 scripts/project_doctor.py --project-dir "$PROJECT"
+python3 scripts/project_doctor.py --project-dir "$PROJECT" --record
+python3 scripts/project_doctor.py --project-dir "$PROJECT" --record --decision hold --reason "missing control" --next-test "matched budget" --budget "2 GPU hours"
+python3 -m unittest discover -s tests -v
+```
+
+`--record` 生成私有交接摘要、目标历史和证据差异。状态目录由报告的 private_state 字段给出，隔离模式默认位于个人工作区，通用模式位于用户目录。两者均使用 `.local/state/auto-research`。目标改变时更新 `goal_version`。主体目标、约束与验收口径共同决定签核版本。不要手动编辑派生摘要。启动或恢复后核对项目与预算，记录关键判断及原因。
+
+`log_experiment.py` 支持 `--run-id`、`--seed`、`--gpu-hours` 和可重复的 `--evidence-file`。同一比较的同内容重放不重复计数，变更结果请使用独立实验 ID。私有记录保存证据摘要。历史 dirty 状态不能单独证明可复现。
+
+`integrity_audit.py` 将报告绑定至目标、台账、计划、评测锁、稿件、引用库、映射源码及 `evidence_files` 中指定的输入。只登记允许读取的文件，不登记封存数据。启用 `require_integrity_audit` 后可以按需要求 `require_alignment`、`require_online` 和 `require_reproduction`。复现要同时指定可信的 `--repro-cmd` 和目标中的 `reproduction_metrics` 数组，每项包含 file、key、expected、atol。报告验证文件数值与容差，独立语义审查仍由研究者负责。
 
 ## 核心架构设计
 

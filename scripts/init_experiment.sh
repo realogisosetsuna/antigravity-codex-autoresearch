@@ -88,7 +88,7 @@ from pathlib import Path
 text = Path(os.environ["SRC"]).read_text(encoding="utf-8")
 for k in ("PROJECT_NAME", "CREATED_AT", "OBJECTIVE"):
     value = os.environ[k]
-    if os.environ["SRC"].endswith(".json"):
+    if os.environ["DST"].endswith(".json"):
         value = json.dumps(value, ensure_ascii=False)[1:-1]
     text = text.replace("{{" + k + "}}", value)
 Path(os.environ["DST"]).write_text(text, encoding="utf-8")
