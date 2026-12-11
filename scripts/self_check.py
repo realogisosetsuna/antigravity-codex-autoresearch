@@ -166,7 +166,6 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
                 patch.object(mcp_mod, "start_codex_job") as launch, \
                 patch.object(mcp_mod, "await_job_with_progress", return_value=("pending", False)) as wait, \
                 patch.object(tempfile, "mkdtemp", return_value=tmp):
-            launch.return_value.done_event.is_set.return_value = False
             for name, extra in (
                 ("astra_consult", {}), ("astra_code", {}), ("astra_resume", {"thread_id": "test"}),
                 ("astra_review", {}), ("astra_review", {"focus_prompt": "leakage"}),
@@ -224,7 +223,7 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
             "method": "tools/call",
             "params": {
                 "name": "astra_wait",
-                "arguments": {"job_id": "nonexistent_self_check_job", "wait_sec": 0},
+                "arguments": {"job_id": "19700101_000000_astra_consult_0000000000000000", "wait_sec": 0},
             },
         },
     ]
@@ -267,7 +266,7 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
         "MCP blocks writes outside allowed_write_roots",
     )
     check(
-        by_id[5]["result"]["isError"] is True and "Unknown `job_id`" in by_id[5]["result"]["content"][0]["text"],
+        by_id[5]["result"]["isError"] is True and "No matching job in this project." in by_id[5]["result"]["content"][0]["text"],
         "astra_wait cleanly reports unknown job_id",
     )
 
@@ -509,6 +508,21 @@ def test_hooks_and_project_lifecycle(
         mock_cfg_env,
     )
     check(r_reserve_watch_all.get("decision") == "deny", "PreToolUse blocks control.sh watch --all")
+
+    for flags in ("release --gpus 7", "watch --gpus 7", "watch --consumer another --gpus 7"):
+        guard = run_json_hook(
+            PRE_HOOK,
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu_reserve_24h/control.sh " + flags}}, "cwd": cwd_str},
+            mock_cfg_env,
+        )
+        check(guard.get("decision") == "deny", f"PreToolUse blocks unscoped or foreign action {flags}")
+
+    r_reserve_claim_ok = run_json_hook(
+        PRE_HOOK,
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu_reserve_24h/control.sh acquire --consumer auto_research --count 1"}}, "cwd": cwd_str},
+        mock_cfg_env,
+    )
+    check(r_reserve_claim_ok == {"decision": "allow"}, "PreToolUse allows valid scoped broker acquisition")
 
     r_secret = run_json_hook(
         PRE_HOOK,

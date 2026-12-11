@@ -13,7 +13,7 @@ Apply these rules inside the Auto Research hub and projects containing `RESEARCH
 
 - Gemini 4 Carbon owns the primary working tree, research direction, ledger and GPU scheduling.
 - The `astra` MCP server uses GPT-6.3-Astra with `ultra` effort by default for `astra_consult`, `astra_code`, `astra_resume` (including existing threads) and `astra_review`. Keep the isolated SQLite runtime and 3600s MCP request timeout. Leave `timeout_sec` unset for typical calls. Use `background=true` for parallel preparation.
-- Use `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, budget and stop condition. It always runs in the background for up to 7200s. Keep the MCP server alive, save each exact job ID and call `astra_wait(job_id="<exact ID>", wait_sec=600)`.
+- Use `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, budget and stop condition. It always runs in the background for up to 7200s. Save each exact job ID, reconnect from the same project after MCP restarts and call `astra_wait(job_id="<exact ID>", wait_sec=600)`.
 - Consult and review in read-only mode. Keep `use_worktree=true` for `astra_code`, then inspect, test and integrate its changes.
 - Call Astra Ultra for new core algorithms, math or statistical verification, result interpretation, attribution, abnormal regressions and two consecutive stalled iterations. Run `astra_review` before multi-GPU, multi-hour or cross-node training.
 
@@ -29,7 +29,7 @@ Apply these rules inside the Auto Research hub and projects containing `RESEARCH
   - **DemoCluster-A** uses the default shell. Request `--exclusive`, never `--gres` or `-G`. Keep `temp/gpu08` names neutral without `hpcuser`, limit each job to 2h and use resumable checkpoints with `USR1` and `--dependency afterany:<job_id>`. Log `democluster-a:<partition>/<node>`.
   - **DemoCluster-I** requires a subshell for every operation, including status, polling and cancellation. Use `(source /usr/local/slurm.secondary/env.sh && ...)`. Request `--gres=gpu:a800:<N>` on `ai`. For partial allocations, omit `--exclusive` and `--gpus` and leave `CUDA_VISIBLE_DEVICES` to cgroups. Inspect `CfgTRES - AllocTRES` via `scontrol show node -o 'gpu[16-19]'` in that subshell. Log `democluster-i:ai/<node>`.
   - Pre-stage weights, data and dependencies on shared Lustre from the login node. Set `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` on compute nodes. Use `/dev/shm/hpcuser_${SLURM_JOB_ID}` for temporary files and Triton, Inductor and CUDA caches with an EXIT cleanup trap.
-- In direct SSH mode only, check `IDLE`, `RESERVED_BY_US` and `EXCLUDED_IN_USE` via `status`. Never touch excluded GPUs. Use the standby reserve procedure in the storage reference together with `launch-bg`, `check-job` and `sync`.
+- In direct SSH mode only, check `IDLE`, `RESERVED_BY_US` and `EXCLUDED_IN_USE` via `status`. Never touch excluded GPUs. Acquire GPUs with `--consumer auto_research` and verify job receipts. Use the standby reserve procedure in the storage reference together with `launch-bg`, `check-job` and `sync`.
 
 ## 5. User standing orders and Lustre quota
 

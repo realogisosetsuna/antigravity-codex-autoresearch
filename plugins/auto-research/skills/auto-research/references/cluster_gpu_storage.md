@@ -65,5 +65,5 @@ python3 "$HUB/scripts/cluster_ctl.py" slurm-cancel --job-id <CONT_JOB_ID>
 
 When `config/cluster.local.json` configures SSH GPU hosts (`node1..nodeN` with node-local `/mnt/data*`):
 1. Probe GPUs & disk space: `python3 "$HUB/scripts/cluster_ctl.py" status`
-2. If `gpu_auto_reserve` (`RESERVED_BY_US`) is enabled, atomically acquire `<ID>` (`control.sh release --gpus <ID>`) before launching and return via `control.sh watch --gpus <ID>` only after all rounds finish (**never** touch `EXCLUDED_IN_USE` or run `watch --all`).
-3. Sync code via `cluster_ctl.py sync`, launch via `cluster_ctl.py launch-bg --node <n> --gpus <ID>`, and monitor via `schedule` + `cluster_ctl.py check-job`.
+2. If `gpu_auto_reserve` (`RESERVED_BY_US`) is enabled, atomically acquire `<ID>` (`control.sh acquire --consumer auto_research --gpus <ID>`) before launching and return via `control.sh watch --consumer auto_research --gpus <ID>` only after all rounds finish (**never** touch `EXCLUDED_IN_USE` or run `watch --all`).
+3. Sync code via `cluster_ctl.py sync`, launch via `cluster_ctl.py launch-bg --node <n> --gpus <ID>`, and verify the project and broker allocation via `prepare-use`. Save the receipt for `cluster_ctl.py check-job --node <n> --pid <pid> --job-id <id>`. Supply `--expect` for fresh outputs. A PID alone only indicates liveness.

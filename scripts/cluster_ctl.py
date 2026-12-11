@@ -37,7 +37,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import RuntimeProfile, load_cluster_config  # noqa: E402
+from ar_config import RuntimeProfile, load_cluster_config, project_path  # noqa: E402
 
 CLUSTER_CFG, _ = load_cluster_config()
 PROFILE = RuntimeProfile(CLUSTER_CFG)
@@ -111,8 +111,12 @@ def base_ssh_args() -> list[str]:
         "StrictHostKeyChecking=accept-new",
     ]
     ssh_cfg = PROFILE.agy_home / ".ssh" / "config"
-    if PROFILE.isolated_mode and ssh_cfg.is_file():
-        args.extend(["-F", str(ssh_cfg)])
+    if PROFILE.isolated_mode:
+        # OpenSSH computes ~ from the account database even if HOME is isolated.
+        if ssh_cfg.is_file():
+            args.extend(["-F", str(ssh_cfg)])
+        else:
+            args.extend(["-o", f"UserKnownHostsFile={ssh_cfg.parent / 'known_hosts'}"])
     return args
 
 
@@ -149,7 +153,7 @@ def run_on_node(node: str, remote_bash: str, timeout: int = 30) -> subprocess.Co
 
     if here == node or node_meta.get("ip") in ("127.0.0.1", "localhost"):
         return subprocess.run(
-            ["bash", "-lc", remote_bash],
+            ["bash", "-c" if PROFILE.isolated_mode else "-lc", remote_bash],
             capture_output=True,
             text=True,
             env=env_iso,
@@ -158,6 +162,13 @@ def run_on_node(node: str, remote_bash: str, timeout: int = 30) -> subprocess.Co
         )
 
     target = f"{node_meta['user']}@{node_meta['ip']}" if node_meta.get("user") else str(node_meta["ip"])
+    if PROFILE.isolated_mode:
+        # SSH does not forward the local environment. Export only non-secret isolation settings.
+        keys = ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+                "TMPDIR", "PIP_CACHE_DIR", "UV_CACHE_DIR", "HF_HOME", "NPM_CONFIG_CACHE")
+        exports = " ".join(f"{key}={shlex.quote(env_iso[key])}" for key in keys)
+        remote_bash = (f"export {exports}\ncd -- {shlex.quote(str(PROFILE.workspace_root))} || exit 1\n"
+                       + remote_bash)
     b64_script = base64.b64encode(remote_bash.encode("utf-8")).decode("ascii")
     remote_entry = f"echo {b64_script} | base64 -d | bash"
     ssh_base = base_ssh_args()
@@ -167,13 +178,15 @@ def run_on_node(node: str, remote_bash: str, timeout: int = 30) -> subprocess.Co
         capture_output=True,
         text=True,
         env=env_iso,
-        timeout=min(timeout, 12),
+        timeout=timeout,
         stdin=subprocess.DEVNULL,
     )
     if r1.returncode == 0:
         return r1
 
-    if "Permission denied" not in (r1.stderr or "") or "no active jobs on this node" in (r1.stderr or ""):
+    # Never replay a remote program after an ambiguous disconnect, PAM denial or command failure.
+    if (r1.returncode != 255 or f"{target}: Permission denied" not in (r1.stderr or "")
+            or "no active jobs on this node" in (r1.stderr or "")):
         return r1
 
     if not AGENT_CRED_FILE.is_file() and not (EXISTING_ASKPASS and EXISTING_ASKPASS.is_file()):
@@ -466,7 +479,9 @@ def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
                 g["yield_to"] = yield_to
                 g["idle_shield_pid"] = shield_pid
 
-                if broker_info:
+                if n == RESERVE_HOST and "auto_research" not in broker_quotas:
+                    g["available_for_research"] = False
+                elif broker_info:
                     if idx in ar_owned:
                         g["available_for_research"] = (len(real_pids) == 0 and not yield_to and idx not in prod_set)
                     elif idx in prod_set or idx in excluded_set:
@@ -477,7 +492,7 @@ def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
                         elif granted_to is not None and granted_to != "auto_research":
                             g["available_for_research"] = False
                         else:
-                            ar_quota = broker_quotas.get("auto_research", 999)
+                            ar_quota = broker_quotas.get("auto_research", 0)
                             g["available_for_research"] = len(ar_owned) < ar_quota
                     else:
                         g["available_for_research"] = bool(g["idle"])
@@ -961,135 +976,81 @@ def cmd_slurm_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
-def prepare_node_gpus_for_research(node: str, gpus_str: str) -> str | None:
-    if not RESERVE_HOST or node != RESERVE_HOST or not RESERVE_STATUS:
-        return None
-    req_ids = [int(x.strip()) for x in gpus_str.split(",") if x.strip().isdigit()]
-    if not req_ids:
-        return None
-    csv_ids = ",".join(str(i) for i in req_ids)
+def cmd_managed_job(args: argparse.Namespace) -> int:
+    """Ship only stdlib code. The node owns the lock, broker call and job lifetime."""
+    from job_runtime import gpu_ids
+    cfg = {k: v for k, v in vars(args).items() if k != "func"}
+    cfg["action"] = args.subcmd
+    if PROFILE.isolated_mode:
+        # Only serialize path policy. Do not ship the cluster configuration or credentials.
+        cfg["workspace"] = str(PROFILE.workspace_root)
+        cfg["state_home"] = str(PROFILE.agy_home / ".local/state/auto-research")
+        cfg["private"] = [str(path) for path in (
+            PROFILE.agy_root, PROFILE.codex_home, PROFILE.mihomo_dir,
+            PROFILE.workspace_root / ".ssh", PROFILE.workspace_root / ".gemini",
+        )]
+        cfg["protected"] = list(FROZEN_RAW_PATHS) + list(CLUSTER_CFG.get("production_protected_paths") or [])
+    timeout = 35
+    if args.subcmd != "check-job":
+        try:
+            gpu_ids(args.gpus)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 2
+        cwd = Path.cwd()
+        local = next((p for p in (cwd, *cwd.parents)
+                      if (not PROFILE.isolated_mode or p.is_relative_to(PROFILE.workspace_root))
+                      and (p / "RESEARCH_GOAL.json").is_file()), None)
+        cfg.update(project=str(local) if local else None,
+                   broker=bool(RESERVE_HOST and args.node == RESERVE_HOST),
+                   status=RESERVE_STATUS, control=RESERVE_CTL,
+                   reserved=sorted(load_production_reservations().get(args.node, set())))
+        if args.subcmd == "exec":
+            cfg.update(workdir=args.cwd, log="", pid_file="")
+            timeout = args.timeout
+    if PROFILE.isolated_mode:
+        try:
+            if args.subcmd == "check-job":
+                if args.log:
+                    cfg["log"] = str(project_path(args.log))
+            else:
+                cwd = Path.cwd()
+                default = cwd if cwd.is_relative_to(PROFILE.workspace_root) else PROFILE.workspace_root
+                workdir = project_path(cfg["workdir"] or default, write=True)
+                cfg["workdir"] = str(workdir)
+                for key in ("pid_file", "log"):
+                    if cfg[key]:
+                        project_path(workdir / cfg[key], write=True)
+                for name in cfg["expect"]:
+                    project_path(workdir / name, write=True)
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 2
+    source = Path(__file__).with_name("job_runtime.py").read_text()
+    script = source + "\nraise SystemExit(run(" + repr(cfg) + "))"
+    return relay(args.node, "python3 -c " + shlex.quote(script), timeout)
 
-    if RESERVE_CTL:
-        prep_cmd = f"{shlex.quote(RESERVE_CTL)} prepare-use --consumer auto_research --gpus {shlex.quote(csv_ids)} --json"
-        r_prep = run_on_node(node, prep_cmd, timeout=20)
-        if r_prep.returncode == 0:
-            return None
-        out_txt = (r_prep.stdout or "").strip()
-        err_txt = (r_prep.stderr or "").strip()
-        if "invalid choice: 'prepare-use'" not in err_txt and "unrecognized arguments" not in err_txt:
-            try:
-                payload = json.loads(out_txt.splitlines()[-1])
-                if payload.get("error"):
-                    return str(payload["error"])
-            except Exception:
-                pass
-            return err_txt or out_txt or f"Priority broker rejected GPU(s) {csv_ids} on `{node}`."
 
-    r = run_on_node(node, f"cat {shlex.quote(RESERVE_STATUS)} 2>/dev/null || true", timeout=8)
-    if r.returncode != 0 or not (r.stdout or "").strip():
-        return None
-    try:
-        st = json.loads(r.stdout)
-        held = sorted(set(req_ids).intersection({int(x) for x in (st.get("reserved_by_us") or [])}))
-        if held:
-            csv_held = ",".join(str(i) for i in held)
-            return (
-                f"GPU(s) {csv_held} on `{node}` are currently held by standby daemon (`reserved_by_us`). "
-                f"Atomically claim and exempt them first with:\n"
-                f"  {RESERVE_CTL} acquire --consumer auto_research --gpus {csv_held}\n"
-                f"and return them only after ALL experiment rounds finish with:\n"
-                f"  {RESERVE_CTL} watch --consumer auto_research --gpus {csv_held}"
-            )
-    except Exception:
-        pass
-    return None
+def relay(node, command, timeout):
+    res = run_on_node(node, command, timeout=timeout)
+    sys.stdout.write(res.stdout or "")
+    sys.stderr.write(res.stderr or "")
+    return res.returncode
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
-    if args.gpus:
-        err = prepare_node_gpus_for_research(args.node, args.gpus)
-        if err:
-            print(err, file=sys.stderr)
-            return 2
-
-    parts: list[str] = []
+    if args.gpus is not None:
+        return cmd_managed_job(args)
     if PROFILE.isolated_mode:
-        parts.append(
-            f"export HOME={shlex.quote(str(PROFILE.agy_home))} "
-            f"HF_HOME={shlex.quote(str(PROFILE.hf_home))} "
-            f"PIP_CACHE_DIR={shlex.quote(str(PROFILE.agy_cache / 'pip'))}"
-        )
-    if args.cwd:
-        parts.append(f"cd {shlex.quote(args.cwd)}")
-    if args.gpus is not None and args.gpus != "":
-        parts.append(f"export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES={shlex.quote(args.gpus)}")
-    parts.append(args.cmd)
-    full_cmd = " && ".join(parts)
-    res = run_on_node(args.node, full_cmd, timeout=args.timeout)
-    if res.stdout:
-        sys.stdout.write(res.stdout)
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    return res.returncode
-
-
-def cmd_launch_bg(args: argparse.Namespace) -> int:
-    if args.gpus:
-        err = prepare_node_gpus_for_research(args.node, args.gpus)
-        if err:
-            print(json.dumps({"ok": False, "node": args.node, "gpus": args.gpus, "error": err}, ensure_ascii=False, indent=2))
+        try:
+            cwd = Path.cwd()
+            default = cwd if cwd.is_relative_to(PROFILE.workspace_root) else PROFILE.workspace_root
+            args.cwd = str(project_path(args.cwd or default))
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
             return 2
-
-    iso_export = (
-        f"export HOME={shlex.quote(str(PROFILE.agy_home))} HF_HOME={shlex.quote(str(PROFILE.hf_home))} && "
-        if PROFILE.isolated_mode
-        else ""
-    )
-    launch_script = (
-        f"mkdir -p {shlex.quote(str(Path(args.log).parent))} {shlex.quote(str(Path(args.pid_file).parent))} && "
-        f"cd {shlex.quote(args.workdir)} && "
-        f"{iso_export}"
-        f"export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES={shlex.quote(args.gpus)} && "
-        f"nohup bash -lc {shlex.quote(args.cmd)} </dev/null >> {shlex.quote(args.log)} 2>&1 & "
-        f"pid=$!; echo $pid > {shlex.quote(args.pid_file)}; sleep 1; "
-        f"if kill -0 $pid 2>/dev/null; then echo \"ALIVE:$pid\"; else echo \"DIED:$pid\"; exit 1; fi"
-    )
-    res = run_on_node(args.node, launch_script, timeout=30)
-    out = (res.stdout or "").strip()
-    alive = "ALIVE:" in out and res.returncode == 0
-    pid = out.split("ALIVE:")[-1].splitlines()[0].strip() if "ALIVE:" in out else None
-    payload = {
-        "ok": alive,
-        "node": args.node,
-        "gpus": args.gpus,
-        "workdir": args.workdir,
-        "pid": int(pid) if pid and pid.isdigit() else pid,
-        "log": args.log,
-        "pid_file": args.pid_file,
-        "detail": out or (res.stderr or "").strip(),
-    }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if alive else 1
-
-
-def cmd_check_job(args: argparse.Namespace) -> int:
-    log_snip = (
-        f" && echo '--- LOG TAIL ---' && tail -n {int(args.tail)} {shlex.quote(args.log)} 2>/dev/null || true"
-        if args.log
-        else ""
-    )
-    check_script = (
-        f"if kill -0 {int(args.pid)} 2>/dev/null; then echo 'STATE=RUNNING'; "
-        f"ps -p {int(args.pid)} -o pid,etime,pcpu,pmem,cmd --no-headers; "
-        f"else echo 'STATE=STOPPED'; fi"
-        f"{log_snip}"
-    )
-    res = run_on_node(args.node, check_script, timeout=20)
-    if res.stdout:
-        sys.stdout.write(res.stdout)
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    return res.returncode
+    prefix = f"cd {shlex.quote(args.cwd)} && " if args.cwd else ""
+    return relay(args.node, prefix + args.cmd, args.timeout)
 
 
 def resolve_rsync_endpoint(spec: str) -> tuple[str | None, str]:
@@ -1198,14 +1159,18 @@ def build_parser() -> argparse.ArgumentParser:
     s_bg.add_argument("--log", required=True)
     s_bg.add_argument("--pid-file", required=True)
     s_bg.add_argument("--cmd", required=True)
-    s_bg.set_defaults(func=cmd_launch_bg)
+    s_bg.set_defaults(func=cmd_managed_job)
+    for command in (s_bg, s_ex):
+        command.add_argument("--min-free-gb", type=int, default=0, help="Minimum free GiB in GPU workdir")
+        command.add_argument("--expect", action="append", default=[], help="Require a fresh nonempty artifact (GPU jobs)")
 
     s_ck = sub.add_parser("check-job", help="Check whether a background PID on a target node is running and tail its log")
     s_ck.add_argument("--node", required=True)
     s_ck.add_argument("--pid", type=int, required=True)
     s_ck.add_argument("--log", default="")
     s_ck.add_argument("--tail", type=int, default=40)
-    s_ck.set_defaults(func=cmd_check_job)
+    s_ck.add_argument("--job-id", help="Verify the launch receipt in addition to the PID")
+    s_ck.set_defaults(func=cmd_managed_job)
 
     s_sy = sub.add_parser("sync", help="Rsync code/artifacts between nodes (`nodeX:/path` <-> `/local/path`)")
     s_sy.add_argument("--src", required=True)

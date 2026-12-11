@@ -7,7 +7,8 @@ while enforcing strict Codex-side sandboxing (`read-only` or `workspace-write`) 
 so Codex never inherits global `danger-full-access`.
 Defaults to GPT-6.3-Astra with `model_reasoning_effort = "ultra"`.
 
-v1.4 Long-Horizon Streaming + Shared-Account Lustre HPC Architecture:
+v2.2 Architecture:
+- Durable per-client jobs. Detached supervisors handle timeouts, recovery and cancellation.
 - Use ultra for bounded research advice. Persistent jobs are opt-in and always return a job ID.
 - Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
 - Multi-threaded concurrent JSON-RPC dispatch (`ping`, `tools/list`, `astra_wait`, and parallel `astra_*` calls never block).
@@ -24,20 +25,16 @@ v1.4 Long-Horizon Streaming + Shared-Account Lustre HPC Architecture:
 
 from __future__ import annotations
 
-import dataclasses
-import datetime as dt
+import hashlib
 import json
 import os
 import re
-import shutil
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -45,9 +42,10 @@ HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import project_path, RuntimeProfile, get_runtime_profile, load_cluster_config  # noqa: E402
 
-SERVER_NAME = "auto-research-codex"
+import astra_runtime as runtime
 from research_state import VERSION, private_root, mode, save, now, state_dir, read, GOAL, version
 
+SERVER_NAME = "auto-research-codex"
 SERVER_VERSION = VERSION
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 DEFAULT_PROTOCOL = "2024-11-05"
@@ -75,49 +73,8 @@ EFFORT_MIN_TIMEOUT_SEC: dict[str, int] = {
 INTERNAL_NO_PROXY = "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,20.0.0.0/8,99.72.0.0/16"
 
 _STDOUT_LOCK = threading.Lock()
-_JOBS_LOCK = threading.Lock()
 _ACTIVE_REQ_LOCK = threading.Lock()
 _ACTIVE_REQ_THREADS: set[threading.Thread] = set()
-
-
-@dataclasses.dataclass
-class AstraJob:
-    job_id: str
-    tool_name: str
-    title: str
-    model: str
-    effort: str
-    cwd: Path
-    sandbox_label: str
-    prompt: str
-    extra_meta: dict[str, Any]
-    timeout_sec: int
-    start_mono: float
-    tmpdir: Path
-    last_msg_path: Path
-    proc: subprocess.Popen[str]
-    done_event: threading.Event = dataclasses.field(default_factory=threading.Event)
-    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
-    thread_id: str | None = None
-    events_count: int = 0
-    commands_count: int = 0
-    last_activity_mono: float = 0.0
-    last_event_type: str = "starting"
-    event_messages: list[str] = dataclasses.field(default_factory=list)
-    event_errors: list[str] = dataclasses.field(default_factory=list)
-    stderr_chunks: list[str] = dataclasses.field(default_factory=list)
-    returncode: int | None = None
-    timed_out: bool = False
-    canceled: bool = False
-    elapsed_sec: float = 0.0
-    last_message: str = ""
-    audit_path: str = ""
-    final_markdown: str = ""
-    final_is_err: bool = False
-
-
-_JOBS: dict[str, AstraJob] = {}
-_JOB_ORDER: list[str] = []
 
 
 def send_jsonrpc(payload: dict[str, Any]) -> None:
@@ -234,56 +191,6 @@ def check_git_state(cwd: Path) -> tuple[bool, bool]:
         return False, False
 
 
-def redact_sensitive(text: str) -> str:
-    if not text:
-        return text
-    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]{16,}", r"\1[REDACTED]", text)
-    text = re.sub(r"(sk-[A-Za-z0-9_\-]{16,})", "[REDACTED_KEY]", text)
-    return text
-
-
-def write_audit_log(job_id: str, record: dict[str, Any]) -> str:
-    try:
-        CALL_LOG_DIR.mkdir(parents=True, exist_ok=True)
-        running_marker = CALL_LOG_DIR / f"{job_id}.running.json"
-        out_path = CALL_LOG_DIR / f"{job_id}.json"
-        out_path.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        running_marker.unlink(missing_ok=True)
-        return str(out_path)
-    except Exception as exc:
-        sys.stderr.write(f"[{SERVER_NAME}] audit log warning: {exc}\n")
-        return ""
-
-
-def write_running_snapshot(job: AstraJob) -> None:
-    try:
-        CALL_LOG_DIR.mkdir(parents=True, exist_ok=True)
-        running_marker = CALL_LOG_DIR / f"{job.job_id}.running.json"
-        with job.lock:
-            snap = {
-                "job_id": job.job_id,
-                "status": "RUNNING",
-                "tool": job.tool_name,
-                "model": job.model,
-                "reasoning_effort": job.effort,
-                "cwd": str(job.cwd),
-                "sandbox_mode": job.sandbox_label,
-                "pid": job.proc.pid,
-                "thread_id": job.thread_id,
-                "events_count": job.events_count,
-                "commands_count": job.commands_count,
-                "last_event_type": job.last_event_type,
-                "elapsed_sec": round(time.monotonic() - job.start_mono, 1),
-                "timeout_sec": job.timeout_sec,
-            }
-        running_marker.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
 def _port_open(port: int, timeout: float = 0.25) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout):
@@ -376,6 +283,10 @@ def resolve_cwd(raw_cwd: Any, prof: RuntimeProfile) -> tuple[Path | None, str | 
         p = p.resolve()
     if prof.enforce_write_boundary and not any(p.is_relative_to(root) for root in prof.allowed_write_roots):
         return None, f"`cwd` is outside isolated workspace boundary: {p}"
+    try:
+        project_path(p)
+    except ValueError as exc:
+        return None, str(exc)
     if not p.exists() or not p.is_dir():
         return None, f"`cwd` does not exist or is not a directory: {p}"
     return p, None
@@ -390,16 +301,15 @@ def format_result_markdown(
     audit_path: str,
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
-    is_err = bool(
-        res.get("timed_out")
-        or res.get("canceled")
-        or (res.get("returncode") not in (0, None) and not res.get("last_message"))
-    )
+    is_err = bool(res.get("timed_out") or res.get("canceled") or res.get("returncode") != 0
+                  or not res.get("last_message") or res.get("state") not in (None,"SUCCEEDED"))
     if res.get("canceled"):
         status = "CANCELED"
     elif res.get("timed_out"):
         status = "TIMEOUT"
-    elif res.get("returncode") == 0:
+    elif res.get("state") in ("LOST", "FAILED"):
+        status = res["state"]
+    elif not is_err:
         status = "OK"
     else:
         status = f"EXIT_{res.get('returncode')}"
@@ -423,57 +333,14 @@ def format_result_markdown(
         header_lines.append(f"- **audit_log**: `{audit_path}`")
 
     body = res.get("last_message") or "(No message returned by Codex)"
+    if is_err:
+        body = "Incomplete invocation. Any partial output is diagnostic only.\n" + body
     sections = ["\n".join(header_lines), "---", body]
     if res.get("event_errors"):
         sections.append("\n#### Reported Errors\n" + "\n".join(f"- {e}" for e in res["event_errors"]))
     if is_err and res.get("stderr"):
         sections.append(f"\n#### Stderr Tail\n```text\n{res['stderr']}\n```")
     return "\n\n".join(sections), is_err
-
-
-def format_running_markdown(job: AstraJob) -> str:
-    now_mono = time.monotonic()
-    with job.lock:
-        elapsed = round(now_mono - job.start_mono, 1)
-        idle_sec = round(now_mono - job.last_activity_mono, 1) if job.last_activity_mono else elapsed
-        ev_cnt = job.events_count
-        cmd_cnt = job.commands_count
-        last_ev = job.last_event_type
-        tid = job.thread_id
-        partial_msg = job.event_messages[-1][:600] if job.event_messages else ""
-
-    lines = [
-        f"### {job.title} (IN PROGRESS)",
-        f"- **status**: `RUNNING` (`{elapsed}s` elapsed / `{job.timeout_sec}s` max, effort=`{job.effort}`, sandbox=`{job.sandbox_label}`)",
-        f"- **job_id**: `{job.job_id}`",
-        f"- **cwd**: `{job.cwd}`",
-        f"- **live_telemetry**: `{ev_cnt}` JSONL events (`{cmd_cnt}` workspace commands/reads), last_event=`{last_ev}` (`{idle_sec}s` ago)",
-    ]
-    if tid:
-        lines.append(f"- **thread_id**: `{tid}`")
-    lines.append("---")
-    lines.append(
-        f"`{job.model}` is running in the background. "
-        f"Call `astra_wait({{\"job_id\": \"{job.job_id}\", \"wait_sec\": 600}})` to await completion and retrieve the full response."
-    )
-    if partial_msg:
-        lines.append(f"\n#### Latest Partial Progress\n{redact_sensitive(partial_msg)}")
-    return "\n".join(lines)
-
-
-def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        for _ in range(10):
-            if proc.poll() is not None:
-                return
-            time.sleep(0.1)
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
 def start_codex_job(
@@ -493,8 +360,7 @@ def start_codex_job(
     last_msg_path: Path,
     extra_meta: dict[str, Any] | None = None,
     audit_extra: dict[str, Any] | None = None,
-) -> AstraJob:
-    start_mono = time.monotonic()
+) -> Path:
     env = prof.build_isolated_env()
     apply_smart_proxy_env(env, prof)
     if prof.use_node_local_sqlite:
@@ -508,221 +374,37 @@ def start_codex_job(
         prompt_stdin = ("[Project context, subordinate to current instructions]\n"
                         + json.dumps(context, ensure_ascii=False)[:5000] + "\n" + prompt_stdin)
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        env=env,
-        start_new_session=True,
-    )
-    if prompt_stdin is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(prompt_stdin)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-
-    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    short_id = uuid.uuid4().hex[:8]
-    job_id = f"{ts}_{tool_name}_{short_id}"
-    job = AstraJob(
-        job_id=job_id,
-        tool_name=tool_name,
-        title=title,
-        model=model,
-        effort=effort,
-        cwd=cwd,
-        sandbox_label=sandbox_label,
-        prompt=prompt_audit,
-        extra_meta=dict(extra_meta or {}),
-        timeout_sec=timeout_sec,
-        start_mono=start_mono,
-        last_activity_mono=start_mono,
-        tmpdir=tmpdir,
-        last_msg_path=last_msg_path,
-        proc=proc,
-    )
-
-    with _JOBS_LOCK:
-        _JOBS[job_id] = job
-        _JOB_ORDER.append(job_id)
-        if len(_JOB_ORDER) > 64:
-            old_id = _JOB_ORDER.pop(0)
-            if old_id in _JOBS and _JOBS[old_id].done_event.is_set():
-                _JOBS.pop(old_id, None)
-
-    write_running_snapshot(job)
-    raw_stdout_lines: list[str] = []
-
-    def _stdout_reader() -> None:
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            raw_stdout_lines.append(raw_line)
-            line = raw_line.strip()
-            now_m = time.monotonic()
-            if not line or not line.startswith("{"):
-                with job.lock:
-                    job.last_activity_mono = now_m
-                continue
-            try:
-                evt = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            etype = str(evt.get("type") or "event")
-            item = evt.get("item")
-            with job.lock:
-                job.events_count += 1
-                job.last_activity_mono = now_m
-                job.last_event_type = etype
-                if etype == "thread.started" and evt.get("thread_id"):
-                    job.thread_id = str(evt["thread_id"])
-                elif not job.thread_id and evt.get("thread_id"):
-                    job.thread_id = str(evt["thread_id"])
-                if isinstance(item, dict):
-                    itype = str(item.get("type") or "")
-                    if itype in ("command_execution", "tool_call", "file_read", "mcp_tool_call"):
-                        job.commands_count += 1
-                    if itype in ("agent_message", "message") and isinstance(item.get("text"), str):
-                        job.event_messages.append(item["text"])
-                if etype in ("error", "turn.failed"):
-                    msg = evt.get("message") or (evt.get("error", {}) if isinstance(evt.get("error"), dict) else evt.get("error"))
-                    if msg:
-                        job.event_errors.append(str(msg))
-
-    def _stderr_reader() -> None:
-        assert proc.stderr is not None
-        for raw_line in proc.stderr:
-            job.stderr_chunks.append(raw_line)
-
-    t_out = threading.Thread(target=_stdout_reader, name=f"{job_id}_out", daemon=True)
-    t_err = threading.Thread(target=_stderr_reader, name=f"{job_id}_err", daemon=True)
-    t_out.start()
-    t_err.start()
-
-    def _reaper() -> None:
-        try:
-            proc.wait(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            job.timed_out = True
-            _terminate_proc_group(proc)
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-
-        t_out.join(timeout=3.0)
-        t_err.join(timeout=3.0)
-
-        elapsed = round(time.monotonic() - job.start_mono, 2)
-        last_message = ""
-        if job.last_msg_path.exists():
-            try:
-                last_message = job.last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
-            except Exception:
-                last_message = ""
-        if not last_message and job.event_messages:
-            last_message = job.event_messages[-1].strip()
-        full_stdout = "".join(raw_stdout_lines)
-        if not last_message and full_stdout and not full_stdout.lstrip().startswith("{"):
-            last_message = full_stdout.strip()
-
-        stderr_tail = redact_sensitive("".join(job.stderr_chunks).strip()[-4000:])
-        clean_last = redact_sensitive(last_message)
-        clean_errs = [redact_sensitive(e) for e in job.event_errors]
-
-        with job.lock:
-            job.returncode = proc.returncode
-            job.elapsed_sec = elapsed
-            job.last_message = clean_last
-            job.event_errors = clean_errs
-            if not job.thread_id and audit_extra and audit_extra.get("fallback_thread_id"):
-                job.thread_id = str(audit_extra["fallback_thread_id"])
-
-        res_dict = {
-            "job_id": job.job_id,
-            "model": job.model,
-            "timeout_sec": job.timeout_sec,
-            "sandbox_mode": job.sandbox_label,
-            "returncode": job.returncode,
-            "timed_out": job.timed_out,
-            "canceled": job.canceled,
-            "elapsed_sec": job.elapsed_sec,
-            "thread_id": job.thread_id,
-            "events_count": job.events_count,
-            "commands_count": job.commands_count,
-            "last_message": job.last_message,
-            "event_errors": job.event_errors,
-            "stderr": stderr_tail,
-        }
-        audit_record = {
-            "tool": job.tool_name,
-            "reasoning_effort": job.effort,
-            "cwd": str(job.cwd),
-            "prompt": job.prompt,
-            **(audit_extra or {}),
-            **res_dict,
-        }
-        audit_record.pop("fallback_thread_id", None)
-        audit_path = write_audit_log(job.job_id, audit_record)
-        md, is_err = format_result_markdown(
-            job.title,
-            res_dict,
-            job.cwd,
-            job.sandbox_label,
-            job.effort,
-            audit_path,
-            extra_meta=job.extra_meta,
-        )
-        with job.lock:
-            job.audit_path = audit_path
-            job.final_markdown = md
-            job.final_is_err = is_err
-
-        shutil.rmtree(job.tmpdir, ignore_errors=True)
-        job.done_event.set()
-
-    threading.Thread(target=_reaper, name=f"{job_id}_reap", daemon=True).start()
-    return job
+    meta = dict(tool=tool_name, title=title, model=model, reasoning_effort=effort,
+                cwd=str(cwd), sandbox_mode=sandbox_label, timeout_sec=timeout_sec,
+                question_sha256=hashlib.sha256(prompt_audit.encode()).hexdigest(),
+                extra_meta=extra_meta or {}, **(audit_extra or {}))
+    cfg = dict(cmd=cmd, prompt=prompt_stdin, last_msg_path=str(last_msg_path),
+               tmpdir=str(tmpdir), fallback_thread_id=meta.pop("fallback_thread_id", None))
+    return runtime.submit(meta, env, cfg)
 
 
-def await_job_with_progress(
-    job: AstraJob,
-    wait_sec: int,
-    progress_token: Any = None,
-) -> tuple[str, bool]:
-    if wait_sec <= 0:
-        return format_running_markdown(job), False
-
+def await_job_with_progress(job: Path, wait_sec: int, progress_token=None) -> tuple[str, bool]:
     deadline = time.monotonic() + wait_sec
+    progress_at = time.monotonic() + 15
     while True:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            break
-        step = min(15.0, rem)
-        if job.done_event.wait(timeout=step):
-            with job.lock:
-                return job.final_markdown, job.final_is_err
-        write_running_snapshot(job)
-        with job.lock:
-            elapsed = time.monotonic() - job.start_mono
-            ev_cnt = job.events_count
-            cmd_cnt = job.commands_count
-            last_ev = job.last_event_type
-        emit_progress(
-            progress_token,
-            elapsed,
-            float(job.timeout_sec),
-            f"[{job.tool_name}/{job.effort}] active {int(elapsed)}s ({ev_cnt} events, {cmd_cnt} reads/cmds, last={last_ev})",
-        )
-
-    if job.done_event.is_set():
-        with job.lock:
-            return job.final_markdown, job.final_is_err
-    return format_running_markdown(job), False
+        row = runtime.observed(job)
+        status = row["state"]
+        if status not in ("QUEUED","RUNNING"):
+            return format_result_markdown(
+                row["title"], row, Path(row["cwd"]), row["sandbox_mode"],
+                row["reasoning_effort"], str(job/"state.json"),
+                {**row.get("extra_meta", {}), "attempt": row.get("attempt"),
+                 "failure_kind": row.get("failure_kind")})
+        current = time.monotonic()
+        summary = (f"{row['model']} / {row['reasoning_effort']}, {row['events_count']} events, "
+                   f"{row['commands_count']} commands, {row.get('elapsed_sec',0)}s / {row['timeout_sec']}s")
+        if current >= deadline:
+            return (f"### {row['title']} ({status})\n- **job_id**: `{row['job_id']}`\n"
+                    f"{summary}\nUse astra_wait with this exact job_id.\n{row.get('preview','')}"), False
+        if current >= progress_at:
+            emit_progress(progress_token, row.get("elapsed_sec",0), row["timeout_sec"], summary)
+            progress_at = current + 15
+        time.sleep(min(0.5, deadline-current))
 
 
 def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
@@ -966,7 +648,7 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
         timeout_sec=timeout_sec,
         tmpdir=tmp,
         last_msg_path=last_msg,
-        audit_extra={"sandbox_mode": sandbox_mode, "fallback_thread_id": thread_id},
+        audit_extra={"fallback_thread_id": thread_id},
     )
     return await_job_with_progress(job, wait_sec, progress_token)
 
@@ -1029,16 +711,8 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
             last_msg_path=last_msg,
             audit_extra={"mode": "native_exec_review"},
         )
-        out_md, is_err = await_job_with_progress(job, wait_sec, progress_token)
-        # A detached, canceled or expired review must not launch a second job via fallback.
-        if (
-            wait_sec == 0
-            or not job.done_event.is_set()
-            or job.canceled
-            or job.timed_out
-            or (job.returncode == 0 and job.last_message)
-        ):
-            return out_md, is_err
+        # A failed native review is never silently re-run with a second budget.
+        return await_job_with_progress(job, wait_sec, progress_token)
 
     scope_desc = (
         f"commit `{commit_sha}` (`git show {commit_sha}`)"
@@ -1075,78 +749,51 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
     )
 
 
-def _recover_latest_audit_markdown(prof: RuntimeProfile) -> tuple[str, bool]:
-    if not CALL_LOG_DIR.is_dir():
-        return "No active Astra jobs in memory and no historical logs found in `logs/astra_calls`.", True
-    files = sorted(
-        [p for p in CALL_LOG_DIR.glob("*.json") if not p.name.endswith(".running.json") and not p.is_symlink()],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not files:
-        return "No active Astra jobs in memory and no completed historical logs found in `logs/astra_calls`.", True
-    latest = files[0]
-    try:
-        rec = json.loads(latest.read_text(encoding="utf-8", errors="replace"))
-    except Exception as exc:
-        return f"Failed to read latest audit log `{latest}`: {exc}", True
-    cwd = Path(str(rec.get("cwd") or prof.workspace_root))
-    effort = str(rec.get("reasoning_effort") or DEFAULT_EFFORT)
-    sandbox = str(rec.get("sandbox_mode") or ("workspace-write" if rec.get("tool") == "astra_code" else "read-only"))
-    return format_result_markdown(
-        f"Recovered Astra Result ({rec.get('tool', 'astra')})",
-        rec,
-        cwd,
-        sandbox,
-        effort,
-        str(latest),
-    )
-
-
 def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
-    prof, _, _ = get_runtime_context()
-    target_id = str(args.get("job_id") or "latest").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", target_id):
-        return "Invalid `job_id`. Use the ID returned by the Astra tool.", True
+    job_id = str(args.get("job_id") or "latest").strip()
     wait_sec = clamp_wait_sec(args.get("wait_sec"), 600)
-    cancel = bool(args.get("cancel", False))
-
-    job: AstraJob | None = None
-    with _JOBS_LOCK:
-        if target_id == "latest":
-            if _JOB_ORDER:
-                running_ids = [jid for jid in reversed(_JOB_ORDER) if jid in _JOBS and not _JOBS[jid].done_event.is_set()]
-                chosen = running_ids[0] if running_ids else _JOB_ORDER[-1]
-                job = _JOBS.get(chosen)
-        else:
-            job = _JOBS.get(target_id)
-
-    if job is None:
-        if target_id == "latest":
-            return _recover_latest_audit_markdown(prof)
-        disk_log = CALL_LOG_DIR / f"{target_id}.json"
-        if not disk_log.is_symlink() and disk_log.is_file():
-            rec = json.loads(disk_log.read_text(encoding="utf-8", errors="replace"))
-            return format_result_markdown(
-                f"Recovered Astra Result ({rec.get('tool', 'astra')})",
-                rec,
-                Path(str(rec.get("cwd") or prof.workspace_root)),
-                str(rec.get("sandbox_mode") or "read-only"),
-                str(rec.get("reasoning_effort") or DEFAULT_EFFORT),
-                str(disk_log),
-            )
-        return f"Unknown `job_id`: `{target_id}`. Pass `job_id=\"latest\"` to inspect the latest Astra job/log.", True
-
-    if cancel and not job.done_event.is_set():
-        job.canceled = True
-        _terminate_proc_group(job.proc)
-        job.done_event.wait(timeout=5.0)
-
-    if job.done_event.is_set():
-        with job.lock:
-            return job.final_markdown, job.final_is_err
-
-    return await_job_with_progress(job, wait_sec, progress_token)
+    owner, client = runtime.client_scope()
+    root = runtime.jobs_dir()
+    if job_id == "latest":
+        if args.get("cancel"):
+            return "Cancel requires the exact job_id.", True
+        # No global fallback across projects or conversations.
+        candidates = []
+        for path in root.glob("*/state.json"):
+            if path.parent.is_symlink() or path.is_symlink():
+                continue
+            row = read(path, {})
+            if client and row.get("owner") == owner and row.get("client") == client:
+                candidates.append((row["created_epoch"], path.parent.name, row["project"]))
+        if not candidates:
+            return "No job in this session. Specify the exact job_id to recover a run.", True
+        projects = {project for _, _, project in candidates}
+        if len(projects) != 1:
+            return "Multiple projects in this session. Specify the exact job_id.", True
+        job_id = max(candidates)[1]
+    if not re.fullmatch(r"[0-9]{8}_[0-9]{6}_astra_(consult|resume|code|review)_[0-9a-f]{8,32}", job_id):
+        return "Invalid job_id.", True
+    folder = root / job_id
+    if folder.is_symlink() or (folder / "state.json").is_symlink():
+        return "Invalid linked job.", True
+    row = read(folder/"state.json")
+    if not row:
+        legacy_path = CALL_LOG_DIR / (job_id + ".json")
+        if legacy_path.is_symlink() or legacy_path.resolve().parent != CALL_LOG_DIR:
+            return "Invalid legacy job.", True
+        legacy = read(legacy_path)
+        if legacy and legacy.get("cwd") and str(runtime.project_root(legacy["cwd"])) == owner:
+            return format_result_markdown("Recovered Astra Result", legacy, Path(legacy["cwd"]),
+                legacy.get("sandbox_mode", "read-only"), legacy.get("reasoning_effort", DEFAULT_EFFORT),
+                str(legacy_path))
+        return "No matching job in this project.", True
+    if row.get("owner") != owner or row.get("job_id") != job_id:
+        return "Job belongs to another project.", True
+    if args.get("cancel") and row["state"] in ("RUNNING","QUEUED"):
+        # Worker owns the actual child. Never signal a stored PID.
+        save(folder/"cancel", {"requested":now()})
+        wait_sec = 5
+    return await_job_with_progress(folder, wait_sec, progress_token)
 
 
 _EFFORT_SCHEMA = {

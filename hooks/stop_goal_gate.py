@@ -22,14 +22,16 @@ from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import infer_tier_from_v1_row, parse_ledger  # noqa: E402
 
 PROJECTS_DIR = HUB_ROOT / "projects"
-LOG_FILE = HUB_ROOT / "logs" / "hooks.log"
+from research_state import private_root
+LOG_FILE = private_root() / "logs" / "hooks.log"
 
 
 def log_event(decision: str, reason: str) -> None:
     try:
-        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LOG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         ts = dt.datetime.now().isoformat(timespec="seconds")
-        with LOG_FILE.open("a", encoding="utf-8") as f:
+        fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"{ts}\tStop\t{decision}\t{reason}\n")
     except Exception:
         pass

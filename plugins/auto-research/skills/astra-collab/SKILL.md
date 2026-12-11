@@ -22,8 +22,8 @@ Carbon handles routine edits, data inspection, cluster scheduling and the primar
 ## 2. Waiting for results
 
 - Ordinary calls wait by default. Leave `timeout_sec` unset for the 2400s process budget (3600s cap, minimums of 1800s for `ultra` and 900s for `high`). Use `background=true` or a shorter `wait_sec` for parallel preparation. A single wait returns by 3540s, within the 3600s request limit. Progress notifications use a 15s heartbeat.
-- `reasoning_effort="persistent"` immediately returns a `job_id` even with `background=false`. Its default budget is 7200s. Use `timeout_sec` to shorten it (30–7200s). Keep the MCP session alive until the result is collected.
-- Save each exact `job_id` with the project and call `astra_wait(job_id="<job_id>", wait_sec=600)` to inspect progress or retrieve the result. A timeout or cancellation may leave incomplete output. After a disconnect, check `logs/astra_calls/` for a matching audit record before retrying. Never use `latest` to identify a particular concurrent call.
+- `reasoning_effort="persistent"` immediately returns a `job_id` even with `background=false`. Its default budget is 7200s. Use `timeout_sec` to shorten it (30–7200s). An independent supervisor continues across MCP restarts.
+- Save each exact `job_id` with the project and call `astra_wait(job_id="<job_id>", wait_sec=600)` to inspect progress or retrieve the result. A timeout or cancellation may leave incomplete output. After a disconnect, use the exact ID in the original project. Check for side effects before retrying a lost job. Never use `latest` to identify a particular concurrent call.
 
 ## 3. Sandbox and integration
 

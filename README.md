@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub (`v2.1` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v2.2` — ScientistTwo-Enhanced)
 
 > **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
@@ -9,6 +9,13 @@
 > 当前节点（`login01` + `an*` 离线 A800 集群 + `labacct7` 多人共享账号 + Lustre `/DEMOFS`）的详细架构改造与性能分析见：[`docs/SHARED_NODE_ARCHITECTURE.md`](docs/SHARED_NODE_ARCHITECTURE.md)。
 
 ---
+
+## v2.2 任务恢复与资源协调
+
+- 新提交的 Astra 调用由独立本地进程监管。MCP 重载后在原项目通过准确的任务 ID 查询。失联时核实已产生的副作用，避免重复派单。只对尚未创建线程且未执行工具的只读网络失败重试一次。原生审查失败后由主控判断是否另起咨询。
+- 仅在直连 SSH 模式下使用 `cluster_ctl.py exec --gpus` 或 `launch-bg` 从课题目录提交前台计算命令。不要在命令内再次后台化。节点确认磁盘、项目占用和已配置的 Broker 授权后启动，允许同项目同工作区的已批准并发。拒绝无法确认归属的申请。系统不会接管存量训练或自动归还显卡。
+- 可选 `--min-free-gb 50` 指定工作盘余量，重复 `--expect metrics.json` 列出必须新写入的非空文件。用 `check-job --node <node> --pid <pid> --job-id <job_id>` 核对回执。检查输出中 RUNNING 为运行中，SUCCEEDED 为命令与文件检查通过，FAILED 为命令失败，UNCONFIRMED 需复核进度或产物，LOST 需人工确认进程身份。旧 PID 仅查询存活，科学结论另行审计。
+- 直连节点作业记录写入对应隔离工作区或普通用户目录下的 `.local/state/auto-research/cluster`。新建日志文件仅当前用户可读写。保留旧版日志原有权限，未自动迁移。运行状态可能包含研究数据，请勿公开。
 
 ## v2.1 兼容升级
 
@@ -67,7 +74,7 @@ flowchart LR
 
 - 通常保留 `ultra`。普通任务默认 2400 秒，上限 3600 秒。需要并行处理时设置 `background=true`。
 - 对有明确停止条件、预算和验收命令的多步工作，可以指定 `reasoning_effort="persistent"`。它立即返回任务 ID，默认和最长运行时间均为 7200 秒，最短可设 30 秒。
-- 保持 MCP 进程运行，保存每个 `job_id` 并使用 `astra_wait(job_id="<job_id>", wait_sec=600)`。单次等待最多 3540 秒。并发时 `latest` 可能指向另一任务。取消或超时后的部分输出不能作为通过证据。
+- 保存每个 `job_id` 并使用 `astra_wait(job_id="<job_id>", wait_sec=600)`。单次等待最多 3540 秒。并发时 `latest` 可能指向另一任务。取消或超时后的部分输出不能作为通过证据。
 - 升级时用 `bash scripts/sync_plugin.sh` 同步隔离安装。已打开的会话先取回后台结果，空闲后在 Antigravity 的 `/mcp` 中重载服务。若仍显示旧注册名，可在新会话加载 `astra`。重新连接同一 tmux 会话不会自动重载 Python 进程。
 
 ## ScientistTwo 课题流程
