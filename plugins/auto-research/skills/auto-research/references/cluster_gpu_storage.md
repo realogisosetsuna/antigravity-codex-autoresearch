@@ -21,15 +21,15 @@ When a node runs a 1-second standby GPU reservation daemon (`gpu_auto_reserve` i
    Confirm target `<ID>` is marked `IDLE` or `RESERVED_BY_US`. **Never touch GPUs marked `EXCLUDED_IN_USE` (active production or parallel sessions).**
 2. **Atomically release & exempt before launching** (mandatory for `RESERVED_BY_US`; never use `stop` or `kill` and never omit `--gpus`):
    ```bash
-   <control.sh> release --gpus <ID>
+   <control.sh> acquire --consumer auto_research --gpus <ID>
    ```
    Keep `<ID>` exempted throughout all rounds of a multi-experiment Auto Research loop (do **not** toggle `watch` between iterations).
 3. **Bind physical GPU IDs explicitly**:
    - Direct local command: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<ID>`
-   - Via `cluster_ctl.py`: `--node <node> --gpus <ID>` (automatically exports both variables and fails fast if `<ID>` is still held in `reserved_by_us`).
+   - Via `cluster_ctl.py`: `--node <node> --gpus <ID>` (checks project ownership, runs prepare-use with consumer auto_research on broker nodes and exports both variables).
 4. **Return GPU only when ALL experiment rounds finish**:
    ```bash
-   <control.sh> watch --gpus <ID>
+   <control.sh> watch --consumer auto_research --gpus <ID>
    ```
    (**Never** run `control.sh watch --all` or `control.sh stop`!)
 

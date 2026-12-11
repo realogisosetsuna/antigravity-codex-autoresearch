@@ -251,12 +251,20 @@ def test_hooks_and_project_lifecycle(mock_cfg_env: dict[str, str], mock_raw_dir:
     )
     check(r_reserve_watch_all.get("decision") == "deny", "PreToolUse blocks control.sh watch --all")
 
-    r_reserve_release_ok = run_json_hook(
+    for flags in ("release --gpus 7", "watch --gpus 7", "watch --consumer another --gpus 7"):
+        guard = run_json_hook(
+            PRE_HOOK,
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu_reserve_24h/control.sh " + flags}}, "cwd": "/tmp"},
+            mock_cfg_env,
+        )
+        check(guard.get("decision") == "deny", f"PreToolUse blocks unscoped or foreign action {flags}")
+
+    r_reserve_claim_ok = run_json_hook(
         PRE_HOOK,
-        {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu_reserve_24h/control.sh release --gpus 7"}}, "cwd": "/tmp"},
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu_reserve_24h/control.sh acquire --consumer auto_research --count 1"}}, "cwd": "/tmp"},
         mock_cfg_env,
     )
-    check(r_reserve_release_ok == {"decision": "allow"}, "PreToolUse allows valid control.sh release --gpus <ID>")
+    check(r_reserve_claim_ok == {"decision": "allow"}, "PreToolUse allows valid scoped broker acquisition")
 
     r_secret = run_json_hook(
         PRE_HOOK,

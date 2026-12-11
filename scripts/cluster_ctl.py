@@ -133,13 +133,14 @@ def run_on_node(node: str, remote_bash: str, timeout: int = 30) -> subprocess.Co
         batch_cmd,
         capture_output=True,
         text=True,
-        timeout=min(timeout, 12),
+        timeout=timeout,
         stdin=subprocess.DEVNULL,
     )
     if r1.returncode == 0:
         return r1
 
-    if "Permission denied" not in (r1.stderr or "") and r1.returncode != 255:
+    # Do not replay commands after a disconnect or a remote program failure.
+    if r1.returncode != 255 or f"{target}: Permission denied" not in (r1.stderr or ""):
         return r1
 
     with askpass_env() as env:
@@ -302,7 +303,9 @@ def probe_all_nodes(node_list: list[str]) -> dict[str, Any]:
                 g["yield_to"] = yield_to
                 g["idle_shield_pid"] = shield_pid
 
-                if broker_info:
+                if n == RESERVE_HOST and not broker_info.get("target_quotas"):
+                    g["available_for_research"] = False
+                elif broker_info:
                     if idx in ar_owned:
                         # Owned by auto_research: reusable if no real job PID is active AND not yielding to higher priority
                         g["available_for_research"] = (len(real_pids) == 0 and not yield_to and idx not in prod_set)
@@ -450,129 +453,44 @@ def cmd_recommend_gpus(args: argparse.Namespace) -> int:
     return 0
 
 
-def prepare_node_gpus_for_research(node: str, gpus_str: str) -> str | None:
-    """Coordinate with optional `gpu_reserve_24h` priority broker before launching on `RESERVE_HOST`.
+def cmd_managed_job(args: argparse.Namespace) -> int:
+    """Ship only stdlib code. The node owns the lock, broker call and job lifetime."""
+    from job_runtime import gpu_ids
+    cfg = {k: v for k, v in vars(args).items() if k != "func"}
+    cfg["action"] = args.subcmd
+    timeout = 35
+    if args.subcmd != "check-job":
+        try:
+            gpu_ids(args.gpus)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 2
+        cwd = Path.cwd()
+        local = next((p for p in (cwd, *cwd.parents) if (p / "RESEARCH_GOAL.json").is_file()), None)
+        cfg.update(project=str(local) if local else None,
+                   broker=bool(RESERVE_HOST and args.node == RESERVE_HOST),
+                   status=RESERVE_STATUS, control=RESERVE_CTL,
+                   reserved=sorted(load_production_reservations().get(args.node, set())))
+        if args.subcmd == "exec":
+            cfg.update(workdir=args.cwd, log="", pid_file="")
+            timeout = args.timeout
+    source = Path(__file__).with_name("job_runtime.py").read_text()
+    script = source + "\nraise SystemExit(run(" + repr(cfg) + "))"
+    return relay(args.node, "python3 -c " + shlex.quote(script), timeout)
 
-    - Verifies requested GPU(s) belong to `auto_research` (or auto-claims permitted `reserved_by_us` GPUs).
-    - Honors cooperative `yield_requests` at inter-wave boundaries if a higher-priority consumer needs a card.
-    - Synchronously clears any 20 GiB `idle_shield` cushion so the launched job gets 100% clean VRAM.
-    """
-    if not RESERVE_HOST or node != RESERVE_HOST or not RESERVE_STATUS:
-        return None
-    req_ids = [int(x.strip()) for x in gpus_str.split(",") if x.strip().isdigit()]
-    if not req_ids:
-        return None
-    csv_ids = ",".join(str(i) for i in req_ids)
 
-    if RESERVE_CTL:
-        prep_cmd = f"{shlex.quote(RESERVE_CTL)} prepare-use --consumer auto_research --gpus {shlex.quote(csv_ids)} --json"
-        r_prep = run_on_node(node, prep_cmd, timeout=20)
-        if r_prep.returncode == 0:
-            return None
-        out_txt = (r_prep.stdout or "").strip()
-        err_txt = (r_prep.stderr or "").strip()
-        if "invalid choice: 'prepare-use'" not in err_txt and "unrecognized arguments" not in err_txt:
-            try:
-                payload = json.loads(out_txt.splitlines()[-1])
-                if payload.get("error"):
-                    return str(payload["error"])
-            except Exception:
-                pass
-            return err_txt or out_txt or f"Priority broker rejected GPU(s) {csv_ids} on `{node}`."
-
-    r = run_on_node(node, f"cat {shlex.quote(RESERVE_STATUS)} 2>/dev/null || true", timeout=8)
-    if r.returncode != 0 or not (r.stdout or "").strip():
-        return None
-    try:
-        st = json.loads(r.stdout)
-        held = sorted(set(req_ids).intersection({int(x) for x in (st.get("reserved_by_us") or [])}))
-        if held:
-            csv_held = ",".join(str(i) for i in held)
-            return (
-                f"GPU(s) {csv_held} on `{node}` are currently held by standby daemon (`reserved_by_us`). "
-                f"Atomically claim and exempt them first with:\n"
-                f"  {RESERVE_CTL} acquire --consumer auto_research --gpus {csv_held}\n"
-                f"and return them only after ALL experiment rounds finish with:\n"
-                f"  {RESERVE_CTL} watch --consumer auto_research --gpus {csv_held}"
-            )
-    except Exception:
-        pass
-    return None
+def relay(node, command, timeout):
+    res = run_on_node(node, command, timeout=timeout)
+    sys.stdout.write(res.stdout or "")
+    sys.stderr.write(res.stderr or "")
+    return res.returncode
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
-    if args.gpus:
-        err = prepare_node_gpus_for_research(args.node, args.gpus)
-        if err:
-            print(err, file=sys.stderr)
-            return 2
-
-    parts: list[str] = []
-    if args.cwd:
-        parts.append(f"cd {shlex.quote(args.cwd)}")
-    if args.gpus is not None and args.gpus != "":
-        parts.append(f"export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES={shlex.quote(args.gpus)}")
-    parts.append(args.cmd)
-    full_cmd = " && ".join(parts)
-    res = run_on_node(args.node, full_cmd, timeout=args.timeout)
-    if res.stdout:
-        sys.stdout.write(res.stdout)
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    return res.returncode
-
-
-def cmd_launch_bg(args: argparse.Namespace) -> int:
-    if args.gpus:
-        err = prepare_node_gpus_for_research(args.node, args.gpus)
-        if err:
-            print(json.dumps({"ok": False, "node": args.node, "gpus": args.gpus, "error": err}, ensure_ascii=False, indent=2))
-            return 2
-
-    launch_script = (
-        f"mkdir -p {shlex.quote(str(Path(args.log).parent))} {shlex.quote(str(Path(args.pid_file).parent))} && "
-        f"cd {shlex.quote(args.workdir)} && "
-        f"export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES={shlex.quote(args.gpus)} && "
-        f"nohup bash -lc {shlex.quote(args.cmd)} </dev/null >> {shlex.quote(args.log)} 2>&1 & "
-        f"pid=$!; echo $pid > {shlex.quote(args.pid_file)}; sleep 1; "
-        f"if kill -0 $pid 2>/dev/null; then echo \"ALIVE:$pid\"; else echo \"DIED:$pid\"; exit 1; fi"
-    )
-    res = run_on_node(args.node, launch_script, timeout=30)
-    out = (res.stdout or "").strip()
-    alive = "ALIVE:" in out and res.returncode == 0
-    pid = out.split("ALIVE:")[-1].splitlines()[0].strip() if "ALIVE:" in out else None
-    payload = {
-        "ok": alive,
-        "node": args.node,
-        "gpus": args.gpus,
-        "workdir": args.workdir,
-        "pid": int(pid) if pid and pid.isdigit() else pid,
-        "log": args.log,
-        "pid_file": args.pid_file,
-        "detail": out or (res.stderr or "").strip(),
-    }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if alive else 1
-
-
-def cmd_check_job(args: argparse.Namespace) -> int:
-    log_snip = (
-        f" && echo '--- LOG TAIL ---' && tail -n {int(args.tail)} {shlex.quote(args.log)} 2>/dev/null || true"
-        if args.log
-        else ""
-    )
-    check_script = (
-        f"if kill -0 {int(args.pid)} 2>/dev/null; then echo 'STATE=RUNNING'; "
-        f"ps -p {int(args.pid)} -o pid,etime,pcpu,pmem,cmd --no-headers; "
-        f"else echo 'STATE=STOPPED'; fi"
-        f"{log_snip}"
-    )
-    res = run_on_node(args.node, check_script, timeout=20)
-    if res.stdout:
-        sys.stdout.write(res.stdout)
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    return res.returncode
+    if args.gpus is not None:
+        return cmd_managed_job(args)
+    prefix = f"cd {shlex.quote(args.cwd)} && " if args.cwd else ""
+    return relay(args.node, prefix + args.cmd, args.timeout)
 
 
 def resolve_rsync_endpoint(spec: str) -> tuple[str | None, str]:
@@ -644,14 +562,18 @@ def build_parser() -> argparse.ArgumentParser:
     s_bg.add_argument("--log", required=True)
     s_bg.add_argument("--pid-file", required=True)
     s_bg.add_argument("--cmd", required=True)
-    s_bg.set_defaults(func=cmd_launch_bg)
+    s_bg.set_defaults(func=cmd_managed_job)
+    for command in (s_bg, s_ex):
+        command.add_argument("--min-free-gb", type=int, default=0, help="Minimum free GiB in GPU workdir")
+        command.add_argument("--expect", action="append", default=[], help="Require a fresh nonempty artifact (GPU jobs)")
 
     s_ck = sub.add_parser("check-job", help="Check whether a background PID on a target node is running and tail its log")
     s_ck.add_argument("--node", required=True, choices=list(NODES))
     s_ck.add_argument("--pid", type=int, required=True)
     s_ck.add_argument("--log", default="")
     s_ck.add_argument("--tail", type=int, default=40)
-    s_ck.set_defaults(func=cmd_check_job)
+    s_ck.add_argument("--job-id", help="Verify the launch receipt in addition to the PID")
+    s_ck.set_defaults(func=cmd_managed_job)
 
     s_sy = sub.add_parser("sync", help="Rsync code/artifacts between nodes (`nodeX:/path` <-> `/local/path`)")
     s_sy.add_argument("--src", required=True)

@@ -1,8 +1,15 @@
-# Antigravity × Codex Auto Research Hub (`v2.1` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v2.2` — ScientistTwo-Enhanced)
 
 一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
 
 ---
+
+## v2.2 任务恢复与资源协调
+
+- 新提交的 Astra 调用由独立本地进程监管。MCP 重载后在原项目通过准确的任务 ID 查询。失联时核实已产生的副作用，避免重复派单。只对尚未创建线程且未执行工具的只读网络失败重试一次。原生审查失败后由主控判断是否另起咨询。
+- 使用 `cluster_ctl.py exec --gpus` 或 `launch-bg` 从课题目录提交前台计算命令。不要在命令内再次后台化。节点确认磁盘、项目占用和已配置的 Broker 授权后启动，允许同项目同工作区的已批准并发。拒绝无法确认归属的申请。系统不会接管存量训练或自动归还显卡。
+- 可选 `--min-free-gb 50` 指定工作盘余量，重复 `--expect metrics.json` 列出必须新写入的非空文件。用 `check-job --node <node> --pid <pid> --job-id <job_id>` 核对回执。检查输出中 RUNNING 为运行中，SUCCEEDED 为命令与文件检查通过，FAILED 为命令失败，UNCONFIRMED 需复核进度或产物，LOST 需人工确认进程身份。旧 PID 仅查询存活，科学结论另行审计。
+- 节点作业记录写入用户目录下的 `.local/state/auto-research/cluster`。新建日志文件仅当前用户可读写。保留旧版日志原有权限，未自动迁移。运行状态可能包含研究数据，请勿公开。
 
 ## v2.1 兼容升级
 
@@ -44,7 +51,7 @@ flowchart LR
      - `astra_code`：默认启用 `--worktree` 在独立 Git worktree 中编写复杂核心模块与单元测试（自动开启受控网络，避免与主工作树发生双写冲突）；
      - `astra_resume`：基于 `thread_id` 进行多轮连续技术辩论与迭代调优；
      - `astra_review`：启动耗时多卡或跨节点训练前的独立第三方 Code Review（专查数据泄漏、评估口径错误、广播/DDP 隐患与路径越界）；
-     - `astra_wait`：轮询查看后台 Astra 任务实时 JSONL 进度、等待完成或一键无损取回最近一次（`"latest"`）已完成的深度分析结果。
+     - `astra_wait`：轮询查看后台 Astra 任务实时 JSONL 进度、等待完成或按本项目当前会话的最近任务（`"latest"`）取回结果。
 2. **两道确定性生命周期护栏（`hooks.json`）**
    - `PreToolUse`（`pre_tool_guard.py`）：硬拦截删除根目录/冻结只读原料盘、拦截终端回显凭据/代理订阅配置、拦截 `codex` 以 `danger-full-access` 裸奔、保护后台自动占卡守护进程红线；常规科研命令显式返回 `allow` 实现无人值守零卡顿。
    - `Stop`（`stop_goal_gate.py`）：读取课题 `RESEARCH_GOAL.json` 中的最小实验轮数（`min_experiments`）与必交产物清单，未达标时自动将 Agent 拉回科学实验闭环（遵守 `continuationActive` 防死循环锁）。
@@ -90,7 +97,7 @@ auto_research/
 ├── workflows/
 │   └── dual_hypothesis_tournament.py        # Antigravity run_workflow 脚本：并行设计多条实验假设 + Astra Ultra 交叉评审
 ├── codex_profiles/                          # Codex 安全分层配置（astra-ro.toml / astra-code.toml）
-├── logs/                                    # [Git 忽略] Astra 调用审计记录与 Hook 日志
+├── logs/                                    # [Git 忽略] 旧版审计与 Hook 日志
 └── projects/                                # [Git 忽略] 具体科研子课题实验仓库目录
 ```
 
@@ -143,7 +150,7 @@ python3 ~/auto_research/scripts/cluster_ctl.py status
 
 - **疑难诊断、结果分析、归因和独立复审**使用 `ultra`。使用 `astra_resume` 续接旧线程时，新一轮也显式指定 6.3 和所选档位。
 - **可独立验收的多步任务**可显式传 `reasoning_effort="persistent"`，例如复现一个失败的 CPU 用例、修复并跑指定回归。写清尝试次数、预算和停止条件。此档自动后台运行，`timeout_sec` 默认及上限为 7200 秒，可缩短至 30 秒。普通档默认 2400 秒，上限 3600 秒。
-- **等待和恢复**时保持 MCP 进程存活，保存返回的具体 `job_id`，通过 `astra_wait(job_id="<job_id>", wait_sec=600)` 取回结果。单次等待最多 3540 秒，预留 MCP 响应时间。并行时 `latest` 可能指向另一项工作。超时或取消时的部分文本不能作为验收结论。
+- **等待和恢复**时保存返回的具体 `job_id`，通过 `astra_wait(job_id="<job_id>", wait_sec=600)` 取回结果。单次等待最多 3540 秒，预留 MCP 响应时间。并行时 `latest` 可能指向另一项工作。超时或取消时的部分文本不能作为验收结论。
 - **更新已安装版本**可运行 `bash scripts/sync_plugin.sh`。已启动的 MCP 进程需要在空闲时重载（Antigravity 的 `/mcp` 中重启 Astra 服务），新会话直接加载新配置。
 
 ### 场景 A：直接把已有的调研 / 研究计划 Markdown 交给新会话自动建库开跑
@@ -169,7 +176,8 @@ python3 ~/auto_research/scripts/cluster_ctl.py status
 - **外部终端查看实验台账**：
   ```bash
   python3 ~/auto_research/scripts/log_experiment.py --project-dir ~/auto_research/projects/<topic> --show
-  ls -lt ~/auto_research/logs/astra_calls/ | head -n 10
-  tail -n 20 ~/auto_research/logs/hooks.log
+  state=$(PYTHONPATH="$HOME/auto_research/scripts" python3 -c 'from research_state import private_root; print(private_root())')
+  ls -lt "$state/jobs" | head -n 10
+  tail -n 20 "$state/logs/hooks.log"
   ```
 - **意外中断接续**：`agy-research -P <topic> -t ar_my_topic -- -c` 恢复最近对话，或直接在新会话中指示读取 `projects/<topic>` 下的 `RESEARCH_PLAN.md`、`EXPERIMENTS.tsv` 与存活训练 PID 无损续跑。

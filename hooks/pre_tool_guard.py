@@ -21,7 +21,8 @@ HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import USER_HOME, load_cluster_config  # noqa: E402
 
-LOG_FILE = HUB_ROOT / "logs" / "hooks.log"
+from research_state import private_root
+LOG_FILE = private_root() / "logs" / "hooks.log"
 ALLOW_DECISION: dict[str, Any] = {"decision": "allow"}
 
 
@@ -65,9 +66,10 @@ def build_guard_context() -> dict[str, Any]:
 
 def log_event(decision: str, tool_name: str, reason: str) -> None:
     try:
-        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LOG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         ts = dt.datetime.now().isoformat(timespec="seconds")
-        with LOG_FILE.open("a", encoding="utf-8") as f:
+        fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"{ts}\tPreToolUse\t{decision}\t{tool_name}\t{reason}\n")
     except Exception:
         pass
@@ -185,23 +187,21 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
             }
 
     if re.search(r"(gpu_reserve_24h/control\.sh|\breserve\.py)\b", s):
-        if re.search(r"(control\.sh|\breserve\.py)\s+stop\b", s):
-            return {
-                "decision": "deny",
-                "reason": "Blocked by Auto-Research Guard: Never use `control.sh stop` (auto_reserve will re-seize the GPU in 1s or release all standby GPUs). Use `control.sh release --gpus <ID>` instead.",
-            }
-        if re.search(r"(control\.sh|\breserve\.py)\s+release\b", s) and "--gpus" not in s:
-            return {
-                "decision": "deny",
-                "reason": "Blocked by Auto-Research Guard: `control.sh release` without `--gpus <ID>` is prohibited (would release all standby GPUs).",
-            }
-        if re.search(r"(control\.sh|\breserve\.py)\s+watch\b", s) and (
-            "--all" in s or "--gpus" not in s
-        ):
-            return {
-                "decision": "deny",
-                "reason": "Blocked by Auto-Research Guard: `control.sh watch --all` (or `watch` without `--gpus <ID>`) is prohibited because it clears `excluded_gpus` used by active production/sessions.",
-            }
+        actions = re.finditer(
+            r"(?:control\.sh|\breserve\.py)\s+(stop|release|watch|prepare-use|acquire)\b([^;&|\n]*)", s
+        )
+        for action in actions:
+            op, flags = action.groups()
+            consumer = re.findall(r"--consumer(?:=|\s+)(\S+)", flags)
+            devices = re.search(r"--gpus(?:=|\s+)[0-9]+(?:,[0-9]+)*(?:\s|$)", flags)
+            count = op == "acquire" and re.search(r"--count(?:=|\s+)[1-9][0-9]*(?:\s|$)", flags)
+            if (op in ("stop", "release") or consumer != ["auto_research"]
+                    or "--all" in flags or not (devices or count)):
+                return {
+                    "decision": "deny",
+                    "reason": "Use acquire --consumer auto_research --count 1, then watch "
+                              "--consumer auto_research --gpus <IDs> only after all users finish.",
+                }
 
     # 2. Gate Slurm commands with explicit confirmation
     if re.search(r"(^|[;&|()\s])(sbatch|srun|salloc|scancel)\b", s):

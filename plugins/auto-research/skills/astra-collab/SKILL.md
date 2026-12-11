@@ -24,7 +24,7 @@ Handle routine file edits, data inspection, glue scripts, and cluster scheduling
 ## 2. Waiting for results
 
 - Ordinary calls wait for completion by default (process budget 2400s, cap 3600s). Pass `background=true` or a shorter `wait_sec` to work in parallel. A single wait returns by 3540s to fit inside the 3600s MCP request timeout.
-- `reasoning_effort="persistent"` immediately returns a `job_id`, even with `background=false`. The process budget defaults to 7200s and can be shortened with `timeout_sec` (30–7200s). Keep this MCP session alive until the result is collected.
+- `reasoning_effort="persistent"` immediately returns a `job_id`, even with `background=false`. The process budget defaults to 7200s and can be shortened with `timeout_sec` (30–7200s). A detached supervisor continues across MCP restarts.
 - Record each exact ID with the project. Use `astra_wait(job_id="<job_id>", wait_sec=600)` to check progress or collect the result. A timeout or cancellation can leave partial text. Treat it as incomplete. Never use `latest` to identify a particular concurrent run.
 
 ## 3. Tool Reference & Worktree Merge Flow
@@ -42,4 +42,4 @@ Handle routine file edits, data inspection, glue scripts, and cluster scheduling
 - **`astra_review(cwd, base_branch=..., commit_sha=..., focus_prompt=..., reasoning_effort="ultra", background=False)`**:
   - Resolve all `[BLOCKER]` and `[MAJOR]` findings before launching full GPU training.
 - **`astra_wait(job_id="<job_id>", wait_sec=600, cancel=False)`**:
-  - Polls or awaits an in-flight Astra job, or recovers the latest completed run from memory / `logs/astra_calls/`.
+  - Polls or awaits an in-flight Astra job, or retrieves the private result by exact ID after a restart. Latest is scoped to this client and ambiguous projects require an exact ID.
