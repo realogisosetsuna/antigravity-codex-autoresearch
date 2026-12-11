@@ -54,3 +54,11 @@ python3 "$HUB/proxy/setup_local_mihomo.py" sync-dns
 - 更新本地隔离版后运行 `bash scripts/sync_plugin.sh` 和 `python3 scripts/self_check.py`。保持 `hpcuser-agy`、私有 tmux、Codex 独立 SQLite 和原有代理配置。新服务注册名为 `astra`，已有服务在取回所有异步任务后再用 `/mcp` 重载。四个入口默认 `gpt-6.3-astra` + `ultra`，显式选择 `persistent` 时立即返回 `job_id`，最多运行 7200 秒。
 - 遵循 [ScientistTwo 课题操作说明](plugins/auto-research/skills/auto-research/SKILL.md)。先锁定基线评测协议，再配对演化候选和新种子做子集快筛，晋级全量并做消融、跨模型评审和完整性审计。开关由项目的 `quality_gates` 决定。
 - 已有项目先用 `migrate_project_v2.py --dry-run --project-dir "$project_dir"` 检查历史。保留在写的旧台账与目标。论文阶段另见 [paper-orchestra](plugins/auto-research/skills/paper-orchestra/SKILL.md)。
+
+## 5. 双版本维护
+
+通用版在 `main`，多人共享账号的隔离版在 `shared-hpc`。比较时用最新的 `origin/main`。重点核对模型与推理档位、MCP 参数、插件版本、课题模板、工作流和测试。保留隔离版在 HOME、SQLite、代理、tmux、作业归属检查和存储路径上的差异。
+
+维护机可配置仓库私有的 Git 过滤器与发布钩子。启用后，完成提交或成功执行插件同步时会检查可发布文件并推送到 `shared-hpc`，随后复核远端提交号。使用 `git hpc-sync check` 查看差异，`git hpc-sync push` 重试已有提交。普通克隆只含示例，不携带这些本机设置或任何发布凭据。
+
+新文件需核对内容和路径，尤其是配置、测试样本、日志与实验产物。只发布具备复用价值的源文件和脱敏模板。遇到远端分叉，先查看双方提交并完成兼容性验证。不得用强制推送解决冲突。
