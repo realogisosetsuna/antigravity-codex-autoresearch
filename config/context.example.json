@@ -1,0 +1,6 @@
+{
+  "default": "shadow",
+  "projects": {
+    "/absolute/path/to/opted-in-project": "auto"
+  }
+}

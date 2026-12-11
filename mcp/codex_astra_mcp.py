@@ -6,7 +6,8 @@ Runs under Antigravity's host Language Server (`ls_core`) outside the terminal s
 while enforcing strict Codex-side sandboxing (`read-only` or `workspace-write`) on every call
 so Codex never inherits global `danger-full-access`.
 
-v2.2 Architecture:
+v2.3 Architecture:
+- Independent per-call context budgets, shadow recommendations and resume continuity.
 - Durable per-client jobs. Detached supervisors handle timeouts, recovery and cancellation.
 - Use ultra for bounded research advice. Persistent jobs are opt-in and always return a job ID.
 - Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
@@ -38,6 +39,7 @@ sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import USER_HOME, load_cluster_config  # noqa: E402
 
 import astra_runtime as runtime
+import astra_context as windows
 from research_state import VERSION, private_root, mode, save, now, state_dir, read, GOAL, version
 
 SERVER_NAME = "auto-research-codex"
@@ -282,6 +284,7 @@ def start_codex_job(
     timeout_sec: int,
     tmpdir: Path,
     last_msg_path: Path,
+    context_args: dict[str, Any] | None = None,
     extra_meta: dict[str, Any] | None = None,
     audit_extra: dict[str, Any] | None = None,
 ) -> Path:
@@ -299,7 +302,16 @@ def start_codex_job(
         prompt_stdin = ("[Project context, subordinate to current instructions]\n"
                         + json.dumps(context, ensure_ascii=False)[:5000] + "\n" + prompt_stdin)
 
-    meta = dict(tool=tool_name, title=title, model=model, reasoning_effort=effort,
+    try:
+        plan = windows.decide(context_args or {}, model, prompt_stdin, runtime.project_root(cwd),
+                              runtime.client_scope()[0], (audit_extra or {}).get("fallback_thread_id"))
+        if plan["requested_window"] is not None:
+            pos = cmd.index("--json")
+            cmd = cmd[:pos] + ["-c", f'model_context_window={plan["requested_window"]}'] + cmd[pos:]
+    except ValueError:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+    meta = dict(context=plan, tool=tool_name, title=title, model=model, reasoning_effort=effort,
                 cwd=str(cwd), sandbox_mode=sandbox_label, timeout_sec=timeout_sec,
                 question_sha256=hashlib.sha256(prompt_audit.encode()).hexdigest(),
                 extra_meta=extra_meta or {}, **(audit_extra or {}))
@@ -319,13 +331,14 @@ def await_job_with_progress(job: Path, wait_sec: int, progress_token=None) -> tu
                 row["title"], row, Path(row["cwd"]), row["sandbox_mode"],
                 row["reasoning_effort"], str(job/"state.json"),
                 {**row.get("extra_meta", {}), "attempt": row.get("attempt"),
+                 "context": windows.describe(row.get("context")),
                  "failure_kind": row.get("failure_kind")})
         current = time.monotonic()
         summary = (f"{row['model']} / {row['reasoning_effort']}, {row['events_count']} events, "
                    f"{row['commands_count']} commands, {row.get('elapsed_sec',0)}s / {row['timeout_sec']}s")
         if current >= deadline:
             return (f"### {row['title']} ({status})\n- **job_id**: `{row['job_id']}`\n"
-                    f"{summary}\nUse astra_wait with this exact job_id.\n{row.get('preview','')}"), False
+                    f"{summary}\n{windows.describe(row.get('context'))}\nUse astra_wait with this exact job_id.\n{row.get('preview','')}"), False
         if current >= progress_at:
             emit_progress(progress_token, row.get("elapsed_sec",0), row["timeout_sec"], summary)
             progress_at = current + 15
@@ -393,6 +406,7 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
         timeout_sec=timeout_sec,
         tmpdir=tmp,
         last_msg_path=last_msg,
+        context_args=args,
     )
     return await_job_with_progress(job, wait_sec, progress_token)
 
@@ -486,6 +500,7 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
         timeout_sec=timeout_sec,
         tmpdir=tmp,
         last_msg_path=last_msg,
+        context_args=args,
         extra_meta={"use_worktree": use_worktree, "network": enable_network},
         audit_extra={"use_worktree": use_worktree, "enable_network": enable_network, "add_dirs": add_dirs},
     )
@@ -545,6 +560,7 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
         timeout_sec=timeout_sec,
         tmpdir=tmp,
         last_msg_path=last_msg,
+        context_args=args,
         audit_extra={"fallback_thread_id": thread_id},
     )
     return await_job_with_progress(job, wait_sec, progress_token)
@@ -602,6 +618,7 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
             timeout_sec=timeout_sec,
             tmpdir=tmp,
             last_msg_path=last_msg,
+            context_args=args,
             audit_extra={"mode": "native_exec_review"},
         )
         # A failed native review is never silently re-run with a second budget.
@@ -630,6 +647,7 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
 
     return handle_astra_consult(
         {
+            **{key: args[key] for key in windows.FIELDS if key in args},
             "prompt": review_prompt,
             "cwd": str(cwd),
             "model": model,
@@ -728,6 +746,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Absolute path to the experiment directory for Astra to inspect.",
                 },
+                **windows.FIELDS,
                 "reasoning_effort": _EFFORT_SCHEMA,
                 "output_schema": {
                     "type": "object",
@@ -771,6 +790,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional extra directories that Astra is permitted to write to.",
                 },
+                **windows.FIELDS,
                 "reasoning_effort": _EFFORT_SCHEMA,
                 "background": _BACKGROUND_SCHEMA,
                 "wait_sec": _WAIT_SCHEMA,
@@ -804,6 +824,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "False (default) keeps Astra in read-only sandbox; True enables workspace-write.",
                 },
+                **windows.FIELDS,
                 "reasoning_effort": _EFFORT_SCHEMA,
                 "background": _BACKGROUND_SCHEMA,
                 "wait_sec": _WAIT_SCHEMA,
@@ -837,6 +858,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional custom review focus or domain-specific invariants to verify.",
                 },
+                **windows.FIELDS,
                 "reasoning_effort": _EFFORT_SCHEMA,
                 "background": _BACKGROUND_SCHEMA,
                 "wait_sec": _WAIT_SCHEMA,
@@ -914,7 +936,10 @@ def _execute_tool_call(req_id: Any, tool_name: str, tool_args: dict[str, Any], p
                 }
             )
             return
-        text_out, is_err = handler(tool_args, progress_token=progress_token)
+        try:
+            text_out, is_err = handler(tool_args, progress_token=progress_token)
+        except ValueError as exc:
+            text_out, is_err = str(exc), True
         send_jsonrpc(
             {
                 "jsonrpc": "2.0",
@@ -949,6 +974,9 @@ def record_loaded_server():
         goal = read(project / GOAL, {})
         receipt = dict(release=VERSION, pid=os.getpid(), client=parent, model=DEFAULT_MODEL,
                        effort=DEFAULT_EFFORT, loaded=now(), cwd=str(project), mode=mode(project, goal))
+        receipt.update(context_policy=windows.policy(runtime.project_root(project)),
+                       context_limits=windows.limits(DEFAULT_MODEL),
+                       context_tools=[t["name"] for t in TOOLS_SCHEMA if "context_profile" in t["inputSchema"]["properties"]])
         save(private_root() / "servers" / f"{parent}.json", receipt)
     except Exception as exc:
         print(f"Unable to record server version: {type(exc).__name__}", file=sys.stderr)

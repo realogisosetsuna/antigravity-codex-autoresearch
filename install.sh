@@ -31,6 +31,16 @@ ln -sfn "${HUB_ROOT}/bin/agy-research" "${HOME}/.local/bin/agy-research"
 ln -sfn "${HUB_ROOT}/codex_profiles/astra-ro.toml" "${HOME}/.codex/astra-ro.config.toml"
 ln -sfn "${HUB_ROOT}/codex_profiles/astra-code.toml" "${HOME}/.codex/astra-code.config.toml"
 
+# Optional named context profiles. Never replace a local customization.
+for size in 272 512 872; do
+  name="astra-${size}k"
+  profile="${CODEX_HOME:-$HOME/.codex}/${name}.config.toml"
+  if [[ ! -e "$profile" && ! -L "$profile" ]]; then
+    mkdir -p "$(dirname "$profile")"
+    ln -s "$HUB_ROOT/codex_profiles/$name.toml" "$profile"
+  fi
+done
+
 if [[ -f "${HUB_ROOT}/vendor/mihomo" ]] && ! command -v mihomo >/dev/null 2>&1 && [[ ! -x "${HOME}/.local/bin/mihomo" ]]; then
   if [[ "$(uname -m)" == "x86_64" ]]; then
     cp -f "${HUB_ROOT}/vendor/mihomo" "${HOME}/.local/bin/mihomo"

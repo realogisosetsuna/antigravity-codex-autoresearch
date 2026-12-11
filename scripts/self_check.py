@@ -185,6 +185,9 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
     for t in tools:
         if t["name"] == "astra_wait":
             continue
+        props=t["inputSchema"]["properties"]
+        check(set(props["context_profile"]["enum"]) == {"auto","inherit","standard","extended"}
+              and "context_budget" in props, f"{t['name']} exposes optional window settings")
         effort_schema = t["inputSchema"]["properties"]["reasoning_effort"]
         check(effort_schema["default"] == "ultra" and {"ultra", "persistent"} <= set(effort_schema["enum"])
               and "gpt-6.3-astra" in t["description"], f"{t['name']} advertises 6.3 Ultra + Persistent")

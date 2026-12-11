@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import astra_context as windows
 from research_state import GOAL, VERSION, now, private_root, read, save, version
 
 
@@ -191,6 +192,7 @@ def supervise(folder, state, cfg):
             return
         telemetry = dict(events_count=0, commands_count=0, last_event_type="starting")
         errors, tail = [], []
+        usage = {}
         last = ""
         with (folder / "stdin.tmp").open("w+", encoding="utf-8") as prompt:
             (folder / "stdin.tmp").unlink()
@@ -231,6 +233,8 @@ def supervise(folder, state, cfg):
                         telemetry["preview"] = last[:600]
                 if event == "turn.completed":
                     telemetry["completed"] = True
+                    if isinstance(e.get("usage"), dict):
+                        usage.update(e["usage"])
                 if event == "turn.failed":
                     telemetry["failed"] = True
                 if event in ("error", "turn.failed"):
@@ -312,6 +316,12 @@ def supervise(folder, state, cfg):
             event_errors=errors,
             elapsed_sec=round(time.monotonic() - start, 2),
         )
+        if state.get("context"):
+            try:
+                windows.finish(state,usage)
+            except Exception as exc:
+                # Metrics cannot turn a successful write into a failed or retried task.
+                state["context"]["telemetry_error"] = type(exc).__name__
         return
 
 
