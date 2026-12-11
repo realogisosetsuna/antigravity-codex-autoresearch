@@ -14,6 +14,7 @@ Apply these rules inside the Auto Research hub and projects containing `RESEARCH
 - Gemini 4 Carbon owns the primary working tree, research direction, ledger and GPU scheduling.
 - The `astra` MCP server uses GPT-6.3-Astra with `ultra` effort by default for `astra_consult`, `astra_code`, `astra_resume` (including existing threads) and `astra_review`. Keep the isolated SQLite runtime and 3600s MCP request timeout. Leave `timeout_sec` unset for typical calls. Use `background=true` for parallel preparation.
 - Use `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, budget and stop condition. It always runs in the background for up to 7200s. Save each exact job ID, reconnect from the same project after MCP restarts and call `astra_wait(job_id="<exact ID>", wait_sec=600)`.
+- For cross-paper or multi-run comparisons, supply `context_budget.evidence` estimates and mark `requires_joint_context` only for inseparable comparisons. Omit `context_profile` to honor the project policy. Check the reported window on the receipt. Resume the same thread at its existing size.
 - Consult and review in read-only mode. Keep `use_worktree=true` for `astra_code`, then inspect, test and integrate its changes.
 - Call Astra Ultra for new core algorithms, math or statistical verification, result interpretation, attribution, abnormal regressions and two consecutive stalled iterations. Run `astra_review` before multi-GPU, multi-hour or cross-node training.
 

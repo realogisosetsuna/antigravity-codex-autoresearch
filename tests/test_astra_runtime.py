@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "mcp"), str(ROOT / "scripts")]
+from ar_config import get_runtime_profile
 import astra_runtime as rt
 import codex_astra_mcp as m
 
@@ -36,7 +37,7 @@ print(json.dumps({"type":"turn.completed"}))
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        temp = tempfile.TemporaryDirectory(dir=get_runtime_profile().ensure_isolated_tmp())
         self.addCleanup(temp.cleanup)
         self.p = Path(temp.name)
         cli = self.p / "fake"
@@ -144,6 +145,12 @@ class RuntimeTests(unittest.TestCase):
         (root / job).symlink_to(self.p, target_is_directory=True)
         self.assertTrue(m.handle_astra_wait({"job_id": job, "cancel": True})[1])
         self.assertFalse((self.p / "cancel").exists())
+
+    def test_worker_exits_between_observations(self):
+        initial = dict(state="RUNNING", job_id="a", worker=dict(pid=123))
+        final = dict(initial, state="SUCCEEDED")
+        with patch.object(rt, "read", side_effect=[initial, final]), patch.object(rt, "identity", return_value=None):
+            self.assertEqual(rt.observed(self.p), final)
 
     def test_timeout(self):
         tmp = self.p / "job"

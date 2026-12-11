@@ -18,6 +18,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from ar_config import get_runtime_profile, project_path
+import astra_context as windows
 from research_state import GOAL, VERSION, now, private_root, read, save, version
 
 
@@ -124,6 +125,11 @@ def observed(folder):
     if state["state"] == "RUNNING":
         worker = state.get("worker")
         if not worker or identity(worker["pid"]) != worker:
+            # The worker may have published a final result between read() and identity().
+            latest = read(folder / "state.json", {})
+            if (latest.get("job_id") == state.get("job_id")
+                    and latest.get("state") in {"SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"}):
+                return latest
             state["state"] = "LOST"
     elif state["state"] == "QUEUED" and time.time() - state["created_epoch"] > 30:
         state["state"] = "LOST"
@@ -212,6 +218,7 @@ def supervise(folder, state, cfg):
             return
         telemetry = dict(events_count=0, commands_count=0, last_event_type="starting")
         errors, tail = [], []
+        usage = {}
         last = ""
         with (folder / "stdin.tmp").open("w+", encoding="utf-8") as prompt:
             (folder / "stdin.tmp").unlink()
@@ -252,6 +259,8 @@ def supervise(folder, state, cfg):
                         telemetry["preview"] = last[:600]
                 if event == "turn.completed":
                     telemetry["completed"] = True
+                    if isinstance(e.get("usage"), dict):
+                        usage.update(e["usage"])
                 if event == "turn.failed":
                     telemetry["failed"] = True
                 if event in ("error", "turn.failed"):
@@ -333,6 +342,12 @@ def supervise(folder, state, cfg):
             event_errors=errors,
             elapsed_sec=round(time.monotonic() - start, 2),
         )
+        if state.get("context"):
+            try:
+                windows.finish(state,usage)
+            except Exception as exc:
+                # Metrics cannot turn a successful write into a failed or retried task.
+                state["context"]["telemetry_error"] = type(exc).__name__
         return
 
 

@@ -19,6 +19,13 @@ Carbon handles routine edits, data inspection, cluster scheduling and the primar
 - Run `astra_review` before multi-GPU, multi-hour or cross-node training. Check leakage, metrics, shape errors, paths, GPU mapping and `/dev/shm` safety. Resolve all `[BLOCKER]` and `[MAJOR]` findings before launch.
 - Keep `ultra` for research decisions, audits and complex implementation. Use `high` for small local checks. Choose `persistent` only for bounded multi-step work with a verifiable exit condition. For example, reproduce a failing CPU test, fix it in the isolated worktree and rerun the specified regression suite. Give an attempt limit, runtime budget and blocker reporting instructions. Keep GPU scheduling and research direction with Carbon.
 
+### Context planning for new calls
+
+- Treat reasoning effort, time budget and context window as separate decisions. A difficult proof with short inputs can use Ultra with a standard window.
+- For substantial evidence, supply `context_budget` with approximate additional token counts in `evidence` (papers, code, results, other), `tool_tokens` and `reply_tokens`. Count only evidence that needs to coexist. Avoid raw logs, held-out material and credentials. First identify exact tables, code ranges, counterexamples and decision criteria.
+- Omit `context_profile` to respect project policy. Default shadow mode records a suggestion and leaves CLI settings in place. Choose `auto` when the caller requests automatic selection. Set `requires_joint_context` inside the budget only when a comparison cannot be chunked. Explicit choices are `standard`, `extended` and `inherit`. Use `context_profile="extended"` for a requested full-window audit.
+- Read the job receipt and check reported effective capacity. If the budget is too large, split the work and report uncovered evidence. Resume keeps the existing thread window. For a different size start a fresh thread with goals, constraints, citations, outstanding tests and budget. Do not repeat training, edits or blind evaluations to resize context.
+
 ## 2. Waiting for results
 
 - Ordinary calls wait by default. Leave `timeout_sec` unset for the 2400s process budget (3600s cap, minimums of 1800s for `ultra` and 900s for `high`). Use `background=true` or a shorter `wait_sec` for parallel preparation. A single wait returns by 3540s, within the 3600s request limit. Progress notifications use a 15s heartbeat.

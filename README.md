@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub (`v2.2` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v2.3` — ScientistTwo-Enhanced)
 
 > **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
@@ -9,6 +9,58 @@
 > 当前节点（`login01` + `an*` 离线 A800 集群 + `labacct7` 多人共享账号 + Lustre `/DEMOFS`）的详细架构改造与性能分析见：[`docs/SHARED_NODE_ARCHITECTURE.md`](docs/SHARED_NODE_ARCHITECTURE.md)。
 
 ---
+
+## v2.3 上下文管理
+
+### 直接使用 Codex CLI
+
+安装脚本在隔离配置指定的 Codex 目录添加三个可选配置，保留同名自定义文件。共享账号下请在下列命令中使用个人包装器 `hpcuser-codex` 替代 `codex`。以下命令仅选择 Astra 模型与窗口，权限和推理档位继续读取现有配置。
+
+```bash
+codex -p astra-272k
+codex -p astra-512k
+codex -p astra-872k
+```
+
+如需固定只读审查权限，可以使用 `codex -p astra-ro -c model_context_window=872000`。个人配置文件位于 `$CODEX_HOME/<name>.config.toml`，隔离模式使用 `RuntimeProfile.codex_home`，通用模式默认使用 `~/.codex`。当前 CLI 仍支持单次 `-c` 覆盖，帮助已标记为弃用。优先用具名配置。用 `/status` 检查用量，`/compact` 可压缩历史。个人默认窗口没有随安装改变。
+
+### Auto Research 任务
+
+`astra_consult`、`astra_review`、`astra_code`、`astra_resume` 共用以下可选参数。已有任务不受影响。`astra_wait` 只读取原任务的判断与结果。
+
+| context_profile | 新任务行为 |
+|---|---|
+| 省略 | 读取项目策略，默认 shadow，仅建议并继承 CLI 设置 |
+| inherit | 继承 CLI 设置 |
+| standard | 指定当前模型的默认窗口 |
+| extended | 指定当前模型允许的最大窗口 |
+| auto | 根据预算和证据能否拆分进行选择 |
+
+```json
+{
+  "context_profile": "auto",
+  "context_budget": {
+    "evidence": {"papers": 60000, "code": 40000, "results": 100000},
+    "tool_tokens": 16384,
+    "reply_tokens": 8192,
+    "requires_joint_context": true
+  }
+}
+```
+
+以上为附加字段。给出必须同时保留的额外 token 估计，不重复计算提示中的内容。支持 `history_tokens` 覆盖历史估计，`evidence.other` 用于其他材料。先用索引和脚本提取所需行。不要传文件原文、密钥、盲测输入、音频或权重作为预算。估算器不遍历项目材料。
+
+- 从 `models_cache.json` 读取模型上限和有效比例。缺失时保留 CLI 原设置并给出原因。以 Astra 6.3 的 272000、872000 和 95% 为例，标准有效预算 258400 的 70% 为 180880。预估超过这一值且必须联合对照时，auto 选择 872000。可分块的任务建议拆分。若预估超过自动选择的容量，先返回拆分提示，不启动任务。推理档位与窗口独立选择。
+- 提示按 UTF-8 字节数除以三向上取整。新对话暂留 16384 给系统说明，工具和回答默认各留 16384 和 8192。估计值不代表实际输入。续接优先沿用当前项目同一线程的窗口及最近一次用量，换档时新开线程并交接目标、约束、对照、证据和待办。无记录的旧线程保持 CLI 原行为。
+- 可将 `config/context.example.json` 复制为 Git 忽略的 `config/context.local.json`，按项目真实根目录选择策略。优先级从高到低为本次参数、单项目策略、default、shadow。回退时将策略改为 shadow 或 inherit。模型缓存与项目策略均按调用读取。
+- 私有任务状态的 `context` 保存估计、选择理由、请求值、客户端有效值及验证状态。`cli_usage` 可包含该线程的累计值。`turn_usage` 仅在能够计算时记录本轮增量。用量和压缩次数缺失时保持未知。窗口回执与预期不同会标记 mismatch，不自动重放。只查询指定线程的本地用量事件，仅读取尾部至多 4 MiB，不复制会话原文。
+
+预览策略与汇总本项目数据，无需调用模型或 GPU
+
+```bash
+python3 scripts/context_report.py --project-dir "$PROJECT" --joint --evidence-tokens 200000
+python3 scripts/context_report.py --project-dir "$PROJECT" --profile auto --joint --evidence-tokens 200000
+```
 
 ## v2.2 任务恢复与资源协调
 

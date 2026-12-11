@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / k) for k in ("hooks", "scripts")]
+from ar_config import get_runtime_profile
 import research_state as state
 import stop_goal_gate as gate
 import integrity_audit as audit
@@ -18,7 +19,7 @@ from log_experiment import HEADER_V1
 
 class ResearchStateTests(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
+        td = tempfile.TemporaryDirectory(dir=get_runtime_profile().ensure_isolated_tmp())
         self.addCleanup(td.cleanup)
         self.p = Path(td.name)
         env = patch.dict(os.environ, AR_STATE_HOME=str(self.p / "private"))

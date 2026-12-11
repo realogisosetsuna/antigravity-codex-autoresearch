@@ -1,0 +1,3 @@
+# Select Astra and its nominal token budget. Inherit effort and permissions.
+model = "gpt-6.3-astra"
+model_context_window = 872000

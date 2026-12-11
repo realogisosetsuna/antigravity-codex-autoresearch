@@ -6,13 +6,14 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from ar_config import get_runtime_profile
 import job_runtime as jr
 import cluster_ctl as ctl
 
 
 class JobTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=get_runtime_profile().ensure_isolated_tmp())
         self.addCleanup(tmp.cleanup)
         self.p = Path(tmp.name)
         self.state = self.p / "status.json"
@@ -120,6 +121,27 @@ echo '{"ok":true,"consumer":"auto_research","prepared_gpus":[3],"allocated":[3]}
         self.assertEqual((self.p / "done").read_text().strip(), "3")
         self.assertEqual((self.p / "new.log").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.finish(self.submit(project="other"))["state"], "SUCCEEDED")
+
+    def test_receipt_finalization_race(self):
+        row = dict(job_id="a", state="RUNNING", supervisor=[100, "start", "boot"],
+                   process=[101, "child", "boot"], heartbeat=time.time(), log="")
+        path = self.p / "101.json"
+        path.write_text(json.dumps(row))
+        cfg = dict(pid=101, job_id="a")
+        with patch.object(jr, "identity", side_effect=[None, row["supervisor"]]), patch("builtins.print") as out:
+            jr.inspect_job(self.p, cfg)
+            pending = json.loads(out.call_args.args[0])
+            self.assertEqual(pending["state"], "RUNNING")
+            self.assertTrue(pending["finalizing"])
+
+        def finish(pid):
+            if pid == 100:
+                jr.atomic(path, json.dumps(dict(row, state="SUCCEEDED", exit_code=0)))
+            return None
+
+        with patch.object(jr, "identity", side_effect=finish), patch("builtins.print") as out:
+            jr.inspect_job(self.p, cfg)
+            self.assertEqual(json.loads(out.call_args.args[0])["state"], "SUCCEEDED")
 
     def test_artifacts_and_lost(self):
         (self.p / "old").write_text("stale")

@@ -87,6 +87,16 @@ fi
 ln -sfn "${HUB_ROOT}/codex_profiles/astra-ro.toml" "${AR_CODEX_HOME}/astra-ro.config.toml"
 ln -sfn "${HUB_ROOT}/codex_profiles/astra-code.toml" "${AR_CODEX_HOME}/astra-code.config.toml"
 
+# Optional named context profiles. Never replace a local customization.
+for size in 272 512 872; do
+  name="astra-${size}k"
+  profile="${AR_CODEX_HOME}/${name}.config.toml"
+  if [[ ! -e "$profile" && ! -L "$profile" ]]; then
+    mkdir -p "$(dirname "$profile")"
+    ln -s "$HUB_ROOT/codex_profiles/$name.toml" "$profile"
+  fi
+done
+
 # 2. Bootstrap private `mihomo` binary into isolated bin dir if available
 if [[ ! -x "${AR_PERSONAL_BIN_DIR}/mihomo" ]] && [[ "$(uname -m)" == "x86_64" ]]; then
   DONOR_MIHOMO=""

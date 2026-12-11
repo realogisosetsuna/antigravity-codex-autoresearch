@@ -144,12 +144,25 @@ def inspect_job(root, cfg):
         if cfg.get("job_id") and cfg["job_id"] != row["job_id"]:
             raise ValueError("Job ID does not match PID record")
         if row["state"] == "RUNNING":
-            if identity(row["supervisor"][0]) != row["supervisor"] or (
-                row["process"] and identity(pid) != row["process"]
-            ):
-                row["state"] = "LOST"
+            # The supervisor reaps its child before verifying artifacts and publishing the
+            # final receipt. A missing child during that interval is not a lost supervisor.
+            child = identity(pid) if row["process"] else None
+            if identity(row["supervisor"][0]) != row["supervisor"]:
+                # An atomic rename may have completed after our original read.
+                if path.is_symlink():
+                    raise ValueError("Invalid job receipt")
+                latest = json.loads(path.read_text())
+                if latest["job_id"] != row["job_id"]:
+                    raise ValueError("PID record changed during verification")
+                row = latest
+                if row["state"] == "RUNNING":
+                    row["state"] = "LOST"
             elif time.time() - row["heartbeat"] > 45:
                 row["state"] = "UNCONFIRMED"
+            elif child is not None and child != row["process"]:
+                row["state"] = "LOST"
+            elif child is None:
+                row["finalizing"] = True
         if row.get("log"):
             scoped(cfg, Path(row["log"]))
         progress(row)

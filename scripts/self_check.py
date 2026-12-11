@@ -256,6 +256,8 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
         if t["name"] == "astra_wait":
             check("job_id" in props and "wait_sec" in props, "astra_wait schema exposes job_id & wait_sec")
         else:
+            check(set(props["context_profile"]["enum"]) == {"auto", "inherit", "standard", "extended"}
+                  and "context_budget" in props, f"{t['name']} exposes optional window settings")
             effort = props["reasoning_effort"]
             check(effort["default"] == "ultra" and {"ultra", "persistent"} <= set(effort["enum"])
                   and "background" in props and "gpt-6.3-astra" in t["description"],
