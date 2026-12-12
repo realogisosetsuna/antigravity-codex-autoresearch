@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from ar_config import control_path, HUB_ROOT, get_runtime_profile, project_path
 from research_state import (
@@ -305,6 +306,22 @@ def notify(p):
         return f"Astra dispatch needs reconciliation ({type(e).__name__}). Check research_cycle before any retry."
 
 
+def handle_event(p):
+    """A user systemd oneshot owns its cgroup until the analysis exits."""
+    while True:
+        result = cycle(p, submit=True)
+        if result["status"] != "pending":
+            if result["status"] in ("failed", "uncertain"):
+                raise RuntimeError(
+                    "Analysis failed or launch uncertain. Inspect the project receipt."
+                )
+            return
+        # Watch locally, without blocking the writer or issuing another model call.
+        # Recheck the latest evidence after completion to coalesce concurrent updates.
+        while job(result["job_id"])["state"] in ("QUEUED", "RUNNING"):
+            time.sleep(2)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-dir", type=Path, required=True)
@@ -316,7 +333,7 @@ if __name__ == "__main__":
     parser.add_argument("--job-id")
     a = parser.parse_args()
     if a.event:
-        notify(a.project_dir.resolve())
+        handle_event(a.project_dir.resolve())
         raise SystemExit(0)
     print(
         json.dumps(

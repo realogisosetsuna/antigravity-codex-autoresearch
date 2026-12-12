@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub (`v3.2` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v3.2.1` — ScientistTwo-Enhanced)
 
 > **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
