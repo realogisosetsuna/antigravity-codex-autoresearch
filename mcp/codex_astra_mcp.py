@@ -415,7 +415,7 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
     return await_job_with_progress(job, wait_sec, progress_token)
 
 
-def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
+def handle_astra_code(args: dict[str, Any], progress_token: Any = None, *, reservation=None):
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return "Missing required `prompt`.", True
@@ -482,6 +482,12 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
         "-o",
         str(last_msg),
     ]
+    if reservation:
+        if not use_worktree or enable_network or add_dirs:
+            raise ValueError("Reserved code must stay in one offline worktree")
+        cmd.extend(["--ignore-user-config", "--ignore-rules", "-c", 'web_search="disabled"'])
+        for feature in ("apps","plugins","multi_agent"):
+            cmd.extend(["--disable",feature])
     if use_worktree:
         cmd.append("--worktree")
     elif not is_git:
@@ -506,8 +512,10 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None) -> tuple
         last_msg_path=last_msg,
         context_args=args,
         extra_meta={"use_worktree": use_worktree, "network": enable_network},
-        audit_extra={"use_worktree": use_worktree, "enable_network": enable_network, "add_dirs": add_dirs},
+        audit_extra={"use_worktree": use_worktree, "enable_network": enable_network, "add_dirs": add_dirs, **(reservation or {})},
     )
+    if reservation:
+        return job.name
     return await_job_with_progress(job, wait_sec, progress_token)
 
 
@@ -905,6 +913,11 @@ def handle_astra_cycle(args, progress_token=None):
     project = Path(runtime.client_scope()[0])
     if not (project / GOAL).is_file():
         return "Start the client in the research project.", True
+    if "implement" in args:
+        if set(args)!={"implement","token"}:
+            return "Pass only the reserved candidate id and current scheduler token.", True
+        result=control(project,"implement",args["token"],dict(id=args["implement"]))
+        return json.dumps(dict(release=VERSION,scheduler=result),ensure_ascii=False),False
     decision = cycle(project, submit=args.get("submit") is True, ack=args.get("ack"),
                      job_id=args.get("job_id"), reason=args.get("reason", ""))
     wave = control(project)
@@ -916,8 +929,9 @@ TOOLS_SCHEMA.append({
     "name":"astra_cycle",
     "description":("Read current project evidence analysis and next-wave status after every result batch. "
                    "Use submit to request missing analysis. After reading, give job_id, ack and reason "
-                   "before new designs or sign-off. Never launches experiments."),
+                   "before new designs or sign-off. For a reserved candidate requiring code, send only implement=id and token to start one isolated implementation with CPU tests. Never launches experiments."),
     "inputSchema":{"type":"object", "additionalProperties":False, "properties":{
+        "implement":{"type":"string"}, "token":{"type":"string"},
         "submit":{"type":"boolean"}, "job_id":{"type":"string"}, "reason":{"type":"string"},
         "ack":{"type":"string","enum":["accept","adapt","reject","defer"]}}}
 })

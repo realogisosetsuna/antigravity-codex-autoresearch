@@ -55,6 +55,7 @@ python3 scripts/hypothesis_ctl.py reserve --project-dir "$P" \
 
 | 操作 | 所需数据 |
 | --- | --- |
+| `implement` | `id` 必须是本轮已保留且未派发实现任务的候选。仅实现和 CPU 检查，详见 [Astra 协作](astra.md)。 |
 | `verdict` | `id`、`reason` 和 `verdict`。`infra`、`engineer`、`validation`、`abandon` 分别表示故障、修复、待验证和放弃。 |
 | 有结果的 `verdict` | `negative`、`inconclusive`、`advance`、`confirmed` 还要传 `results`，列出本轮未使用过的实验 ID。 |
 | `confirmed` 的额外条件 | 至少两个种子的正向全量结果及当前目标下可比的全量对照。`comparison` 填 `data`、`metric`、`stage`、`control`、`matched`、`guardrails_pass`、`effect`。主控核实配置匹配、约束满足和实际改善幅度。 |

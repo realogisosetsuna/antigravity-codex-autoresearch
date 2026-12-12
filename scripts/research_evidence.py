@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import paired_evidence
 from ar_config import HUB_ROOT
 from log_experiment import parse_ledger
 from research_state import LEDGER, read, state_dir
@@ -128,8 +129,16 @@ def build(p, g, rows):
         if eid in ids:
             for name, sha in a.get("files", {}).items():
                 files[name] = (sha, eid, a.get("seed"))
+    paired = {}
     for spec in read(HUB_ROOT / "config/evidence.local.json", {}).get(str(p), []):
         eid = spec["exp_id"]
+        if (
+            eid in ids
+            and spec.get("arm")
+            and spec.get("protocol")
+            and type(spec.get("seed")) is int
+        ):
+            paired[spec["file"]] = spec
         if eid in ids and spec["file"] not in files:
             files[spec["file"]] = (spec["sha256"], eid, spec.get("seed"))
     total = 0
@@ -139,7 +148,27 @@ def build(p, g, rows):
             sha = hashlib.sha256(raw).hexdigest()
             if want and sha != want:
                 raise ValueError
-            if name.endswith(".json"):
+            extra = {}
+            if name in paired:
+                spec = paired[name]
+                if (
+                    sha != spec["sha256"]
+                    or eid != spec["exp_id"]
+                    or not name.endswith(".json")
+                    or (seed is not None and str(seed) != str(spec["seed"]))
+                ):
+                    raise ValueError
+                samples = paired_evidence.index(json.loads(raw), DENY)
+                extra = dict(
+                    arm=spec["arm"], protocol=spec["protocol"], samples=samples
+                )
+                seed = spec["seed"]
+                lines = [
+                    f"{k}: n={len(v)}, fields={sorted(set.intersection(*(set(x) for x in v.values())))}"
+                    for k, v in samples.items()
+                ]
+                total += len(raw)
+            elif name.endswith(".json"):
                 lines = list(metrics(json.loads(raw)))
             else:
                 lines = [clean(x)[:1200] for x in raw.decode().splitlines()]
@@ -147,7 +176,12 @@ def build(p, g, rows):
             if not lines or total > 12000000:
                 raise ValueError
             sources["s" + str(len(sources) + 1)] = dict(
-                file=clean(name), sha256=sha, exp_id=eid, seed=seed, lines=lines
+                file=clean(name),
+                sha256=sha,
+                exp_id=eid,
+                seed=seed,
+                lines=lines,
+                **extra,
             )
         except (ValueError, OSError, RecursionError, OverflowError):
             unavailable.append(eid)
@@ -157,7 +191,7 @@ def build(p, g, rows):
 def catalog(pack):
     return {
         k: {
-            **{a: b for a, b in s.items() if a != "lines"},
+            **{a: b for a, b in s.items() if a not in ("lines", "samples")},
             "line_count": len(s["lines"]),
         }
         for k, s in pack["sources"].items()
@@ -165,6 +199,11 @@ def catalog(pack):
 
 
 TOOLS = {
+    "paired_statistics": (
+        "Check paired raw item means. Pass 2 or 4 comma-separated arm labels from list_sources, identical split and metric key from read_source. Returns A-B or (A-B)-(C-D), per-seed deltas and item bootstrap interval in original units. Incompatible samples, protocol or seeds fail.",
+        ["arms", "split", "metric"],
+        [],
+    ),
     "find_experiments": (
         "Search ALL ledger rows newest first. Space-separated terms, all required. Use a trial prefix, mechanism, metric or seed.",
         ["query"],
@@ -193,7 +232,9 @@ def lookup(pack, name, args):
     offset = args.get("offset", 0)
     if type(offset) != int or offset < 0 or len(query) > 300:
         raise ValueError
-    if name == "find_experiments":
+    if name == "paired_statistics":
+        hits = [paired_evidence.contrast(pack, **args)]
+    elif name == "find_experiments":
         hits = [
             r
             for r in reversed(pack["rows"])
@@ -288,6 +329,22 @@ def serve(folder):
                             dict(
                                 tool=name,
                                 source=args.get("source"),
+                                check=(
+                                    {
+                                        k: value["hits"][0][k]
+                                        for k in (
+                                            "arms",
+                                            "split",
+                                            "metric",
+                                            "n_items",
+                                            "seeds",
+                                            "delta",
+                                            "item_percentile_95",
+                                        )
+                                    }
+                                    if name == "paired_statistics"
+                                    else None
+                                ),
                                 hits=len(value["hits"]),
                                 size=len(text.encode()),
                             )

@@ -5,8 +5,9 @@ Apply these rules in the hub and in projects with `RESEARCH_GOAL.json` or `RESEA
 ## Ownership and evidence
 
 - Carbon owns the main working tree, ledger, merges and compute scheduling. Preserve the bound conversation, approved queue, ongoing jobs and wakeups.
-- Start handoffs and result batches with `astra_cycle`. Read the analysis and record `job_id`, `ack` and a reason. Include counterevidence and limits. An actor label alone cannot establish consultation.
+- Start handoffs and result batches with `astra_cycle`. Read the analysis and record `job_id`, `ack` and a reason. Lead with the strongest supported claim per comparison. Check actual evidence reads, matched controls, effect sizes and counterexamples. Close settled questions. Separate scope limits from blockers. An actor label alone cannot establish consultation.
 - Delegate experiment design and bounded implementation with tests to Astra. Use `ultra` for analysis and review, `persistent` only for bounded multi-step work with a stop condition. Keep edits in a separate Git worktree and verify the diff before integration.
+- For reserved code changes call `astra_cycle(implement=id, token=token)`, collect with `astra_wait`, review the CPU tests and integrate only an approved diff. Reuse existing code when sufficient. Do not dispatch during harvest.
 - Keep design and final review in separate threads. Review code with `astra_review` before long or cross-node training. Preserve evaluation locks, frozen inputs and blind-test boundaries.
 
 ## Scheduling
