@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ar_config import HUB_ROOT
 
-VERSION = "3.2.1"
+VERSION = "3.3.0"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"

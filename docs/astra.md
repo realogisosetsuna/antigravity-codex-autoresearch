@@ -27,7 +27,11 @@ python3 scripts/research_cycle.py --project-dir "$P" \
   --job-id "$JOB" --ack adapt --reason "$WHY"
 ```
 
-自动分析以目标版本、台账和评测锁内容区分批次。输入包含目标、约束、阶段、上一决定摘要与最近 **12 行**的部分字段。需要更早的对照时，用 `astra_consult` 指定允许读取的材料。不要把凭据或封存数据写入目标、台账或提示。
+自动分析以目标版本、台账和评测锁内容区分批次。自动带入最近 12 条与最多 10 条历史候选，ID 前缀只用于召回。分析、设计和质疑可以自主检索整个台账的实验字段、搜索报告、分页读配置与原始 JSON 数值。`evidence.reads` 按实际成功的工具返回计数，`hits=0` 表示未命中，空列表不能视作核验通过。每轮最多 36 次查询，返回约 144 KB 后停止。独立终审继续隔离。
+
+数据来自本次快照中的 `RESEARCH_PLAN.md`、目标的 `evidence_files` 和登记时哈希匹配的材料。旧对照可在不入库的 `config/evidence.local.json` 中按项目绝对路径列出 `[{"exp_id":"...","file":"runs/.../summary.json","sha256":"..."}]`。只登记可共享、非封存材料。文件变化时跳过，检查 `unavailable`。工具不能接收任意路径。
+
+分析首句给出证据支持的最强主张。逐项判断是否能定稿，区分直接对照、交互及泛化范围。反例和不确定性要量化，只有会改变判断的缺口才阻止该项结论收敛。不要把凭据或封存数据写入目标、台账或提示。
 
 通常由结果登记和 Stop 检查触发分析。若还有外部程序直接改写台账，可在已绑定且活跃的项目执行 `python3 scripts/watch_results.py --project-dir "$P" --install` 安装用户级 systemd 路径监听。停用时用 `systemctl --user disable --now "$UNIT"`，`UNIT` 为安装时输出的 `.path` 单元名。
 
