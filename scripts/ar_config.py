@@ -46,3 +46,12 @@ def load_cluster_config() -> tuple[dict[str, Any], bool]:
         }
     }
     return base, False
+
+
+def autonomous_tools() -> bool:
+    """Machine-local consent for unattended commands. Never inherited from project data."""
+    try:
+        file = HUB_ROOT / "config/autonomy.local.json"
+        return json.loads(file.read_text()).get("full_access") is True
+    except (OSError, ValueError, AttributeError):
+        return False

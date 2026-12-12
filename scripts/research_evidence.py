@@ -117,6 +117,7 @@ def metrics(data, prefix=""):
 
 
 def build(p, g, rows):
+    p = p.resolve()
     sources = {}
     unavailable = []
     files = {x: (None, "goal", "") for x in g.get("evidence_files", [])}

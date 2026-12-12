@@ -135,6 +135,10 @@ class RuntimeTests(unittest.TestCase):
 
     def test_bounded_transport_retry(self):
         text, err = self.rpc("astra_consult", cwd=str(self.p), prompt="retry")
+        if m.autonomous_tools():
+            self.assertTrue(err, text)
+            self.assertNotIn("**attempt**: " + chr(96) + "2", text)
+            return
         self.assertFalse(err, text)
         self.assertIn("**attempt**: " + chr(96) + "2", text)
 

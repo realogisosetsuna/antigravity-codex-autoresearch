@@ -205,13 +205,16 @@ def supervise(folder, state, cfg):
                 stdin=prompt,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=cfg["tmpdir"] if state.get("research_role") else state["cwd"],
+                cwd=cfg["tmpdir"] if state.get("research_role") and state["sandbox_mode"]=="read-only" else state["cwd"],
                 start_new_session=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
             )
         state["cli"] = identity(proc.pid)
+
+        telemetry.update(tool_results={}, approval_denials=0)
+        seen_tools=set()
 
         def stdout_reader():
             nonlocal last
@@ -228,8 +231,18 @@ def supervise(folder, state, cfg):
                     telemetry["thread_id"] = str(e["thread_id"])
                 item = e.get("item") or {}
                 if isinstance(item, dict):
-                    if item.get("type") in ("command_execution", "tool_call", "file_read", "mcp_tool_call"):
-                        telemetry["commands_count"] += 1
+                    kind=item.get("type")
+                    if kind in ("command_execution", "tool_call", "file_read", "mcp_tool_call","web_search","file_change","collab_tool_call"):
+                        seen_tools.add(item.get("id",telemetry["events_count"]))
+                        telemetry["commands_count"]=len(seen_tools)
+                        if event=="item.completed":
+                            error=str(item.get("error") or "")
+                            failed=bool(error) or item.get("status") in ("failed","declined") or item.get("exit_code") not in (None,0)
+                            label=kind+("_failed" if failed else "_ok")
+                            counts=telemetry["tool_results"]
+                            counts[label]=counts.get(label,0)+1
+                            if re.search("approval|declined|rejected by",error,re.I):
+                                telemetry["approval_denials"]+=1
                     if item.get("type") in ("agent_message", "message") and item.get("text"):
                         last = scrub(str(item["text"]))
                         telemetry["preview"] = last[:600]

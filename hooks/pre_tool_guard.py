@@ -19,7 +19,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import USER_HOME, load_cluster_config  # noqa: E402
+from ar_config import autonomous_tools, USER_HOME, load_cluster_config  # noqa: E402
 
 from research_state import private_root
 LOG_FILE = private_root() / "logs" / "hooks.log"
@@ -230,8 +230,8 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                 "reason": "Blocked by Auto-Research Guard: Never print `agent.md`, `auth.json`, or Mihomo subscription config contents to terminal stdout/logs.",
             }
 
-    # 5. Prevent Codex CLI invocations with full unsandboxed bypass during automated runs
-    if re.search(r"\bcodex\b", s) and (
+    # 5. Only installations explicitly opted into full access may request it.
+    if not autonomous_tools() and re.search(r"\bcodex\b", s) and (
         "--dangerously-bypass-approvals-and-sandbox" in s or "danger-full-access" in s
     ):
         return {

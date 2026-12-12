@@ -16,6 +16,8 @@ export PATH="$HOME/.local/bin:$PATH"
 bash scripts/init_experiment.sh demo "在相同训练预算下检验新方法能否改善主指标"
 ```
 
+Codex 后台任务权限可在本机单独配置。启用全权限后，命令与联网无需交互审批，进程拥有当前用户的文件读写权限。详见[无人值守权限](docs/astra.md#无人值守权限)。
+
 这会创建独立的 Git 仓库 `projects/demo`。启动器默认使用 `auto` 模式，关闭 Antigravity 终端沙箱，并将主目录和系统仓库加入工作区。在可信环境中运行，需要终端沙箱时追加 `--sandboxed`。
 
 ```bash

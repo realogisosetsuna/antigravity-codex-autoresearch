@@ -40,7 +40,7 @@ python3 scripts/log_experiment.py --project-dir "$P" \
 
 - 一个实验 ID 对应一行。不得用同一 ID 改写结果。可用 `--run-id` 标明执行尝试，`--gpu-hours` 登记成本，重复 `--evidence-file` 绑定多份证据。
 - 调度出的试验须用 `--parent-id` 指向候选，`--tier` 与候选的 `subset` 或 `full` 一致。`--decision` 记录单次结果。跨实验的科学判断另用 `verdict` 提交。
-- 有效台账变更可触发只读分析，可能消耗 Codex 额度。用 `python3 scripts/log_experiment.py --project-dir "$P" --summary` 查看统计。
+- 有效台账变更可触发批次分析，可能消耗 Codex 额度。用 `python3 scripts/log_experiment.py --project-dir "$P" --summary` 查看统计。
 
 ## 提交决定
 
@@ -63,3 +63,7 @@ python3 scripts/hypothesis_ctl.py reserve --project-dir "$P" \
 | `close` | 提供 `reason` 结束探索。先处理未收任务。 |
 
 每个目标版本上限为四轮探索、两次工程修复。`discovery_gpu_hours` 可限制候选的预计总成本。连续两次 `negative` 或 `inconclusive` 会触发独立质疑，在剩余预算内最多再做一次判别实验。不能用改名、重复结果或历史 `keep` 补足胜者数。
+
+## 实验血缘
+
+登记前检查父 ID，使用精确的已有实验或假设 ID。拒绝未知父项和循环。对于同一配置的重评记录，若父 ID 拼写错误且实验编号相同，先运行 `python3 scripts/repair_lineage.py --project-dir "$P" --exp-id "$CHILD" --parent-id "$PARENT"`。核对唯一的历史配置、哈希及执行记录，确认后追加 `--apply TOKEN`。在没有并发写入时使用。该命令同步修正台账和私有执行记录，保存原始备份与变更摘要。它不改变指标。若启用了台账监听，改动会触发新一批分析。

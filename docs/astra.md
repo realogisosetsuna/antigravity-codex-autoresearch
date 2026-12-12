@@ -2,6 +2,14 @@
 
 [返回首页](../README.md) · [六个 MCP 工具](../plugins/auto-research/README.md) · [实验与调度](experiments.md)
 
+## 无人值守权限
+
+在可信的本机安装中，可将 `config/autonomy.local.json` 设为 `{"full_access":true}`。只有系统仓库的本机配置能启用此选项。该文件不入库，项目目标、台账和提示都不能授权。省略配置时，自动分析只启用证据服务器，编码默认限制在工作区。
+
+启用后，该安装下的新分析、设计、质疑、咨询、代码评审和实现任务以当前系统用户权限运行，使用 `danger-full-access`、`approval_policy="never"` 与实时搜索。内置证据服务器单独设为自动批准。可直接执行 Shell、读写文件、使用网络及检索本地资料。工作树只隔离改动，无法限制进程访问其他目录。请仅在可信环境启用，尤其要防范检索内容中的恶意指令。外部服务的登录和配额仍然适用。禁用时将开关改为 `false`，下一次新任务生效。
+
+研究分工仍适用。核查时只在临时文件中计算，主控负责训练、合并和实验登记。保留盲测边界与设备归属。两份正式独立匿名终审只读冻结快照。显式 `enable_network=false` 的实现和 `writable=false` 的续聊仍按调用者的限制执行。旧会话不能自动提权。
+
 ## 读一次分析，记一次判断
 
 在项目根目录启动 Antigravity。主控调用 `astra_cycle` 可以同时看到当前分析和调度状态。外部终端也能从系统仓库根目录查询。
@@ -15,6 +23,7 @@ python3 scripts/research_cycle.py --project-dir "$P"
 | --- | --- |
 | `inactive` / `closed` | 核对目标是否激活、绑定、暂停或已结题，以及 `codex_collaboration` 开关。 |
 | `new` | 如需分析，传 `submit=true`，终端使用 `--submit`。这会消耗模型额度。 |
+| `batching` | 台账最后变更后等 60 秒，最长从首条起等 180 秒。无需重复提交。 |
 | `pending` | 保留 `job_id`，继续收获已批准的工作。同一项目的后续变化会合并处理。 |
 | `ready` | 读完建议，核对证据覆盖范围，登记 `accept`、`adapt`、`reject` 或 `defer` 并写明原因。 |
 | `recorded` | 已登记。暂缓的决定可补充判断，旧批次不能替新证据签核。 |
@@ -26,6 +35,8 @@ python3 scripts/research_cycle.py --project-dir "$P"
 python3 scripts/research_cycle.py --project-dir "$P" \
   --job-id "$JOB" --ack adapt --reason "$WHY"
 ```
+
+`access` 报告实际启动策略、各类工具完成和失败次数及已识别的审批拒绝。`coverage` 只统计命中，不代表结论正确。`batch` 报告新增行和该轮可获得的 token 用量。`context_report.py` 汇总合并的额外行、缓存及检索命中。
 
 自动分析以目标版本、台账和评测锁内容区分批次。自动带入最近 12 条与最多 10 条历史候选，ID 前缀只用于召回。分析、设计和质疑可以自主检索整个台账的实验字段、搜索报告、分页读配置与原始 JSON 数值。`evidence.reads` 按实际成功的工具返回计数，`hits=0` 表示未命中，空列表不能视作核验通过。按可读材料动态设置每轮 24–112 次查询和约 60–960 KB 的返回预算。达到上限后停止继续读取。独立终审继续隔离。
 
@@ -72,4 +83,4 @@ python3 scripts/context_report.py --project-dir "$P" --joint --evidence-tokens 2
 
 `paired_statistics` 接受 `arms="A,B"` 或 `"A,B,C,D"`，另传 `split` 和 `metric`。结果为 A−B 或 (A−B)−(C−D)，原始单位、样本等权。要求同协议、同种子集合、同一样本及匹配的参考长度。按样本共同重采样 2,000 次得到条件区间，单列各训练种子的效应。区间不涵盖新种子的不确定性，未做多重比较校正。不能用它替代语料级加权统计。
 
-设计阶段同时给出实现、CPU 测试及统计分析计划。已保留候选需要改代码时，主控传 `astra_cycle(implement="候选 ID", token="当前令牌")`。该操作启动一次独立 Git 工作树任务，使用 Persistent、关闭网络、隐藏 GPU。用 `astra_wait` 收取，审查差异后再决定是否合入。收获既有队列时不开放此入口。
+设计阶段同时给出实现、CPU 测试及统计分析计划。已保留候选需要改代码时，主控传 `astra_cycle(implement="候选 ID", token="当前令牌")`。该操作启动一次独立 Git 工作树任务，使用 Persistent，默认隐藏 GPU，联网按本机无人值守设置。用 `astra_wait` 收取，审查差异后再决定是否合入。收获既有队列时不开放此入口。

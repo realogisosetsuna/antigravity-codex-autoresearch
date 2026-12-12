@@ -146,4 +146,6 @@ class Scheduler(unittest.TestCase):
                 self.op("implement", id="one")
             submit.assert_called_once()
             self.assertTrue(submit.call_args.args[0]["use_worktree"])
-            self.assertFalse(submit.call_args.args[0]["enable_network"])
+            self.assertEqual(
+                submit.call_args.args[0]["enable_network"], h.astra.autonomous_tools()
+            )

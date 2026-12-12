@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ar_config import HUB_ROOT
 
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"
@@ -138,6 +138,16 @@ def evidence(project, manuscripts=None):
     }
 
 
+def hypothesis_ids(project):
+    tree = read(project / "HYPOTHESIS_TREE.json", {})
+    hypotheses = {
+        i["id"] for pool in ("seed_pool", "evolved_pool") for i in tree.get(pool, [])
+    }
+    for epoch in tree.get("epochs", {}).values():
+        hypotheses.update(epoch["trials"])
+    return hypotheses
+
+
 def ledger_info(project):
     from log_experiment import HEADER_V1, HEADER_V2, VALID_DECISIONS
 
@@ -153,6 +163,7 @@ def ledger_info(project):
     )
     header = lines[0] if lines else []
     bad, counts, dirty, decisions, parents = [], collections.Counter(), 0, [], set()
+    links = {}
     for n, cells in enumerate(lines[1:], 2):
         row = dict(zip(header, cells))
         if (
@@ -166,14 +177,23 @@ def ledger_info(project):
         dirty += int("-dirty" in row.get("git_sha", ""))
         if row.get("parent_id") not in (None, "-", ""):
             parents.add(row["parent_id"])
+            links[row["exp_id"]] = row["parent_id"]
         decisions.append([row["exp_id"], row["decision"]])
-    tree = read(project / "HYPOTHESIS_TREE.json", {})
-    hypotheses = {
-        i["id"] for pool in ("seed_pool", "evolved_pool") for i in tree.get(pool, [])
-    }
-    for epoch in tree.get("epochs", {}).values():
-        hypotheses.update(epoch["trials"])
+    hypotheses = hypothesis_ids(project)
+    cycles = set()
+    visited = set()
+    for start in links:
+        node = start
+        chain = {}
+        while node in links and node not in visited:
+            if node in chain:
+                cycles.update(list(chain)[chain[node] :])
+                break
+            chain[node] = len(chain)
+            node = links[node]
+        visited.update(chain)
     return {
+        "lineage_cycles": sorted(cycles),
         "columns": len(header),
         "known_schema": header in (HEADER_V1, HEADER_V2),
         "rows": max(0, len(lines) - 1),
@@ -215,6 +235,8 @@ def issues(project, goal, ledger, audit):
         from review_evidence import check
 
         errors.extend(check(project, goal))
+    if ledger.get("lineage_cycles"):
+        errors.append("cyclic ledger parents")
     if ledger["unknown_parents"]:
         errors.append("unknown ledger parents")
     tree = read(project / "HYPOTHESIS_TREE.json", {})

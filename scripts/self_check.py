@@ -131,7 +131,9 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
                         and f'model_reasoning_effort="{effort}"' in cmd
                         and call["timeout_sec"] == (7200 if override else 2400)
                         and wait.call_args.args[1] == (0 if override else 2400)
-                        and call["sandbox_label"] == ("workspace-write+worktree" if name == "astra_code" else "read-only"),
+                        and call["sandbox_label"] == (("danger-full-access"+("+worktree" if name=="astra_code" else "")) if mcp_mod.autonomous_tools() else ("workspace-write+worktree" if name=="astra_code" else "read-only"))
+                        and ('approval_policy="never"' in cmd)
+                        and (not mcp_mod.autonomous_tools() or 'sandbox_mode="danger-full-access"' in cmd),
                         f"{name} via {call['tool_name']} uses 6.3 {effort} with correct wait and sandbox",
                     )
 
@@ -281,7 +283,8 @@ def test_hooks_and_project_lifecycle(mock_cfg_env: dict[str, str], mock_raw_dir:
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "codex exec -s danger-full-access 'hi'"}}, "cwd": "/tmp"},
         mock_cfg_env,
     )
-    check(r_codex_unsafe.get("decision") == "deny", "PreToolUse blocks codex danger-full-access")
+    from ar_config import autonomous_tools
+    check(r_codex_unsafe.get("decision") == ("allow" if autonomous_tools() else "deny"), "PreToolUse respects local autonomous consent")
 
     r_raw_write = run_json_hook(
         PRE_HOOK,
