@@ -30,7 +30,7 @@ class CycleTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def launch(self, p, role, prompt, key, thread=None):
+    def launch(self, p, role, prompt, key, thread=None, prepared=None):
         id = str(len(self.jobs))
         self.jobs[id] = dict(
             project=str(p),
@@ -77,14 +77,27 @@ class CycleTests(unittest.TestCase):
         with patch.object(
             c.bridge.windows,
             "previous",
-            return_value=dict(model=c.MODEL, history_tokens=2),
+            return_value=dict(
+                model=c.MODEL,
+                history_tokens=2,
+                research_role="analysis",
+                sandbox_mode="read-only",
+            ),
         ), patch.object(
             c.bridge.windows,
             "decide",
             return_value=dict(expected_effective=100, estimated_tokens=60),
         ) as plan:
             self.assertEqual(c.reusable(self.p, r, dict(turn=3), "x"), "abc")
-            self.assertIsNone(c.reusable(self.p, r, dict(turn=4), "x"))
+            self.assertEqual(c.reusable(self.p, r, dict(turn=12), "x"), "abc")
+            self.assertIsNone(
+                c.reusable(self.p, r, dict(turn=2, revision="wrong"), "x")
+            )
+            self.assertIsNone(
+                c.reusable(
+                    self.p, dict(r, context=dict(compactions=1)), dict(turn=2), "x"
+                )
+            )
             plan.return_value["estimated_tokens"] = 70
             self.assertIsNone(c.reusable(self.p, r, dict(turn=2), "x"))
 
@@ -97,3 +110,20 @@ class CycleTests(unittest.TestCase):
             slept.assert_called_once()
         self.assertEqual(len(self.jobs), 1)
         self.assertEqual(c.cycle(self.p)["status"], "ready")
+
+    def test_topic_and_dynamic_budget(self):
+        first = c.focus(self.p, self.g)
+        (self.p / c.LOCK).write_text("{}")
+        self.assertNotEqual(first, c.focus(self.p, self.g))
+        with patch.object(
+            c.bridge.windows,
+            "limits",
+            return_value=dict(standard=272000, extended=872000, percent=95),
+        ):
+            for size, window in [(20, 272000), (600000, 872000)]:
+                (self.p / "RESEARCH_PLAN.md").write_text(
+                    ("a" * 99 + "\n") * (size // 100)
+                )
+                pack, args = c.prepare(self.p, self.g, "analysis")
+                plan = c.bridge.windows.decide(args, c.MODEL, "x", self.p, str(self.p))
+                self.assertEqual(plan["requested_window"], window)

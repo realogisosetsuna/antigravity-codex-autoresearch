@@ -27,7 +27,7 @@ python3 scripts/research_cycle.py --project-dir "$P" \
   --job-id "$JOB" --ack adapt --reason "$WHY"
 ```
 
-自动分析以目标版本、台账和评测锁内容区分批次。自动带入最近 12 条与最多 10 条历史候选，ID 前缀只用于召回。分析、设计和质疑可以自主检索整个台账的实验字段、搜索报告、分页读配置与原始 JSON 数值。`evidence.reads` 按实际成功的工具返回计数，`hits=0` 表示未命中，空列表不能视作核验通过。每轮最多 36 次查询，返回约 144 KB 后停止。独立终审继续隔离。
+自动分析以目标版本、台账和评测锁内容区分批次。自动带入最近 12 条与最多 10 条历史候选，ID 前缀只用于召回。分析、设计和质疑可以自主检索整个台账的实验字段、搜索报告、分页读配置与原始 JSON 数值。`evidence.reads` 按实际成功的工具返回计数，`hits=0` 表示未命中，空列表不能视作核验通过。按可读材料动态设置每轮 24–112 次查询和约 60–960 KB 的返回预算。达到上限后停止继续读取。独立终审继续隔离。
 
 数据来自本次快照中的 `RESEARCH_PLAN.md`、目标的 `evidence_files` 和登记时哈希匹配的材料。旧对照可在不入库的 `config/evidence.local.json` 中按项目绝对路径列出 `[{"exp_id":"...","file":"runs/.../summary.json","sha256":"..."}]`。只登记可共享、非封存材料。文件变化时跳过，检查 `unavailable`。工具不能接收任意路径。
 
@@ -57,7 +57,7 @@ python3 scripts/context_report.py --project-dir "$P" --joint --evidence-tokens 2
 
 - 普通 MCP 任务的窗口优先级为单次 `context_profile`、[本机配置](../config/context.example.json)中的项目绝对路径、`default`、`auto`。配置文件保存为 `config/context.local.json`。可选 `standard`、`extended`、`inherit` 或 `auto`。
 - `auto` 读取本机模型缓存。按 272K / 872K 和 95% 有效比例计算，标准有效容量为 258,400。估算超过 180,880 且证据必须共同读取时，选择扩展窗口。能拆分时优先拆分。缓存缺失时继承 CLI 设置。检查 `requested_window`、`observed_effective` 和 `verification`，预览值只是估计。
-- 自动分析固定使用 GPT-6.3-Astra Ultra 和 `auto`。同一分析线程最多四轮，历史用量未知、预计用量达到有效容量的七成或目标改变时重新交接。手动 `astra_resume` 沿用原窗口，跨目标、未知线程或需要换窗时另开咨询。
+- 自动分析固定使用 GPT-6.3-Astra Ultra 和 `auto`。同一问题可连续复用线程。目标、活动主张、协议、队列阶段或版本变化时交接；上下文已压缩、窗口不符、历史用量未知或预计占用达到有效容量七成也交接。新线程带入近期决策，重新核对证据。自动估算考虑相关报告、对照与检索开销。目标的 `analysis_joint_files` 可额外选入已授权材料的相对路径参与估算，不增加读取权限。`session` 区分预计窗口与实测窗口。手动 `astra_resume` 沿用原窗口，跨目标、未知线程或需要换窗时另开咨询。
 - 直接使用 Codex 可选 `codex -p astra-272k`、`codex -p astra-512k`、`codex -p astra-872k`。这些配置只选择模型和窗口。`astra-ro` 是只读配置，`astra-code` 允许工作区写入与联网。详见[配置文件](../codex_profiles/)。
 
 ## 找回任务
