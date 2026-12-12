@@ -83,7 +83,7 @@ def recall(rows, n=10):
     return sorted(reversed(rows[:-12]), key=weight, reverse=True)[:n]
 
 
-def allowed(p, name, *, goal_files=()):
+def allowed(p, name, *, goal_files=(), summaries=()):
     p = project_path(p)
     f = Path(name)
     if (
@@ -93,9 +93,15 @@ def allowed(p, name, *, goal_files=()):
         or DENY.search(name)
     ):
         raise ValueError
-    # Only the goal can opt specific active reports into the evidence snapshot.
-    report = (name in goal_files and f.parts[:2] == ("reports", "active")
-              and len(f.parts) >= 4 and f.suffix in (".md", ".json"))
+    # The only additional report allowed by local registration is a pinned summary.
+    report = (
+        f.parts[:2] == ("reports", "active")
+        and len(f.parts) >= 4
+        and (
+            (name in goal_files and f.suffix in (".md", ".json"))
+            or (name in summaries and len(f.parts) == 4 and f.name == "summary.json")
+        )
+    )
     if not report and name != "RESEARCH_PLAN.md" and f.parts[0] not in (
         "docs",
         "paper",
@@ -122,7 +128,8 @@ def allowed(p, name, *, goal_files=()):
     root = project_path(p / "runs") if f.parts[0] == "runs" else p
     if f.parts[0] == "runs" and root != p / "runs":
         mount = root.relative_to(os.path.commonpath((p, root)))
-        if not mount.parts or any(x.startswith(".") or DENY.search(x) for x in mount.parts):
+        if (not mount.parts or "reports" in mount.parts
+                or any(x.startswith(".") or DENY.search(x) for x in mount.parts)):
             raise ValueError
     expected = root / Path(*f.parts[1:]) if f.parts[0] == "runs" else path
     if (
@@ -138,7 +145,7 @@ def allowed(p, name, *, goal_files=()):
 def metrics(data, prefix=""):
     if isinstance(data, dict):
         for k, v in data.items():
-            if re.fullmatch(r"[\w.%+-]{1,90}", k) and not DENY.search(k):
+            if re.fullmatch(r"[\w.%+-]{1,90}", k) and not DENY.search(k) and clean(k) == k:
                 yield from metrics(v, prefix + k + ".")
     elif type(data) in (int, float) and math.isfinite(data):
         yield prefix[:-1] + "=" + str(data)
@@ -160,23 +167,56 @@ def build(p, g, rows):
             for name, sha in a.get("files", {}).items():
                 files[name] = (sha, eid, a.get("seed"))
     paired = {}
+    summaries, invalid = set(), set()
     for spec in local_sources(p):
-        eid = spec["exp_id"]
+        if not isinstance(spec, dict):
+            continue
+        eid, name = spec.get("exp_id"), spec.get("file")
+        if not isinstance(name, str) or not isinstance(eid, str) or eid not in ids:
+            continue
+        if name.startswith("reports/"):
+            # Historical summaries have to match both the ledger and the local
+            # SHA-256 pin. Never use their raw items for paired comparisons.
+            digest = spec.get("sha256")
+            old = files.get(name)
+            if (
+                not eid or eid == "[omitted]" or clean(eid) != eid
+                or not re.fullmatch(r"reports/active/[^/]+/summary\.json", name)
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                or name in summaries
+                or (old and old[1] != "goal" and old[:2] != (digest.lower(), eid))
+            ):
+                if name not in goal_files or name.endswith("/summary.json"):
+                    invalid.add(name)
+                    unavailable.append(eid)
+                continue
+            summaries.add(name)
+            seed = spec.get("seed")
+            files[name] = (digest.lower(), eid, seed if type(seed) is int else None)
+            continue
         if (
-            eid in ids
-            and spec.get("arm")
+            spec.get("arm")
             and spec.get("protocol")
             and type(spec.get("seed")) is int
         ):
-            paired[spec["file"]] = spec
-        if eid in ids and spec["file"] not in files:
-            files[spec["file"]] = (spec["sha256"], eid, spec.get("seed"))
+            paired[name] = spec
+        if name not in files and spec.get("sha256"):
+            files[name] = (spec["sha256"], eid, spec.get("seed"))
     total = 0
     for name, (want, eid, seed) in files.items():
         try:
-            raw = allowed(p, name, goal_files=goal_files).read_bytes()
+            if name in invalid:
+                raise ValueError
+            path = allowed(p, name, goal_files=goal_files, summaries=summaries)
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+                raw = handle.read(4 * 1024**2 + 1)
+            if len(raw) > 4 * 1024**2:
+                raise ValueError
             if isinstance(seed, str):
                 seed = clean(seed)
+            elif seed is not None and type(seed) is not int:
+                raise ValueError
             sha = hashlib.sha256(raw).hexdigest()
             if want and sha != want:
                 raise ValueError
@@ -184,7 +224,9 @@ def build(p, g, rows):
             if name in paired:
                 spec = paired[name]
                 if (
-                    sha != spec["sha256"]
+                    sha != spec.get("sha256")
+                    or any(not isinstance(label, str) or clean(label) != label
+                           for label in (spec["arm"], spec["protocol"]))
                     or eid != spec["exp_id"]
                     or not name.endswith(".json")
                     or (seed is not None and str(seed) != str(spec["seed"]))

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from research_state import atomic, exclusive, digest, fingerprint, save, read, state_dir, version, GOAL
+from research_state import hypothesis_ids, atomic, exclusive, digest, fingerprint, save, read, state_dir, version, GOAL
 import collections
 import datetime as dt
 import re
@@ -260,6 +260,20 @@ def append_trial(proj_dir, tsv_path, args):
     matches = [line.split("\t") for line in existing.splitlines() if line.split("\t")[1:2] == [args.exp_id]]
     if matches and (len(matches) != 1 or matches[0][1:] != row[1:]):
         raise ValueError(f"Conflicting experiment ID: {args.exp_id}")
+    parent = row[hdr.index("parent_id")]
+    if not matches and parent not in ("", "-"):
+        prior = {r["exp_id"]:r["parent_id"] for r in parse_ledger(tsv_path)[1]}
+        hypotheses = hypothesis_ids(proj_dir)
+        seen = {args.exp_id}
+        while parent not in ("", "-"):
+            if parent in seen:
+                raise ValueError("Cyclic experiment lineage")
+            seen.add(parent)
+            if parent not in prior:
+                if parent not in hypotheses:
+                    raise ValueError("Unknown parent. Use the exact ledger or hypothesis ID.")
+                break
+            parent = prior[parent]
     files = {name: fingerprint(proj_dir / name) for name in args.evidence_file}
     if None in files.values():
         raise ValueError("Missing evidence file")

@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, unittest, subprocess
+import hashlib, json, os, sys, tempfile, unittest, subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -157,3 +157,51 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             e.serve(p)
         self.assertFalse((p.parent.parent / "other").exists())
+
+    def test_registered_summaries_need_ledger_and_digest(self):
+        p = self.p
+        cfg = p.parent / "config/evidence.local.json"
+        name = "reports/active/R2/summary.json"
+        rows = [dict(exp_id="known")]
+        save(p / name, {"score": 1, "blind": {"score": 2}, "password": 123,
+                        "description": "not a number", "dev": [{"id": 1, "value": 2}]})
+        digest = hashlib.sha256((p / name).read_bytes()).hexdigest()
+        item = dict(exp_id="known", file=name, sha256=digest,
+                    arm="A", protocol="demo", seed=42)
+
+        def build(*entries):
+            save(cfg, {str(p): entries})
+            return e.build(p, {}, rows)
+
+        with patch.object(e, "state_dir", return_value=p):
+            save(p / "attempts/old.json", dict(experiment=rows[0], files={name: digest}))
+            self.assertFalse(build()["sources"])
+        self.assertFalse(build(dict(item, exp_id="missing"))["sources"])
+        for bad in (None, "", "bad", "a" * 64):
+            self.assertFalse(build(dict(item, sha256=bad))["sources"])
+        pack = build(item)
+        self.assertEqual(pack["sources"]["s1"]["exp_id"], "known")
+        self.assertEqual(pack["sources"]["s1"]["lines"], ["score=1"])
+        self.assertNotIn("samples", pack["sources"]["s1"])
+        self.assertNotIn("not a number", str(pack))
+        self.assertFalse(build(item, dict(item, sha256="f" * 64))["sources"])
+        save(p / name, {"score": 99})
+        stale = build(item)
+        self.assertFalse(stale["sources"])
+        self.assertEqual(stale["unavailable"], ["known"])
+        self.assertFalse(e.build(p, dict(evidence_files=[name]), rows)["sources"])
+
+    def test_registered_reports_are_narrowly_scoped(self):
+        p = self.p
+        for name in ("reports/active/R2/SUMMARY.md", "reports/active/R2/stats.json",
+                     "reports/archive/R2/summary.json", "reports/active/R2/dev/summary.json",
+                     "reports/active/blind/summary.json", "reports/active/linked/summary.json"):
+            if "linked" in name:
+                (p / name).parent.mkdir(parents=True)
+                (p / name).symlink_to(p / "runs/stats.json")
+            else:
+                save(p / name, {"score": 1})
+            digest = hashlib.sha256((p / name).read_bytes()).hexdigest()
+            pin = dict(exp_id="known", file=name, sha256=digest)
+            save(p.parent / "config/evidence.local.json", {str(p): [pin]})
+            self.assertFalse(e.build(p, {}, [dict(exp_id="known")])["sources"], name)

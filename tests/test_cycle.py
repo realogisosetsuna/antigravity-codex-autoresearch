@@ -81,7 +81,9 @@ class CycleTests(unittest.TestCase):
                 model=c.MODEL,
                 history_tokens=2,
                 research_role="analysis",
-                sandbox_mode="read-only",
+                sandbox_mode=(
+                    "danger-full-access" if c.autonomous_tools() else "read-only"
+                ),
             ),
         ), patch.object(
             c.bridge.windows,
@@ -127,3 +129,36 @@ class CycleTests(unittest.TestCase):
                 pack, args = c.prepare(self.p, self.g, "analysis")
                 plan = c.bridge.windows.decide(args, c.MODEL, "x", self.p, str(self.p))
                 self.assertEqual(plan["requested_window"], window)
+
+    def test_quiet_period_and_cap(self):
+        def write(t):
+            with (self.p / LEDGER).open("a") as f:
+                f.write("\t".join([str(t)] * len(HEADER_V2)) + "\n")
+            os.utime(self.p / LEDGER, (t, t))
+
+        with patch.object(c.time, "time") as clock, patch.object(
+            c.subprocess, "Popen"
+        ) as worker:
+            worker.return_value.pid = os.getpid()
+            for t in (1000, 1050, 1100, 1150):
+                write(t)
+                clock.return_value = t
+                self.assertEqual(c.cycle(self.p, submit=True)["status"], "batching")
+                self.assertFalse(self.jobs)
+            worker.assert_called_once()
+            clock.return_value = 1181
+            self.assertEqual(c.cycle(self.p, submit=True)["status"], "pending")
+            self.assertEqual(len(self.jobs), 1)
+            self.assertFalse((c.state_dir(self.p) / "batch.json").exists())
+
+    def test_observed_coverage(self):
+        r = c.coverage(
+            dict(
+                reads=[
+                    dict(tool="read_source", hits=0),
+                    dict(tool="paired_statistics", hits=1),
+                ]
+            )
+        )
+        self.assertFalse(r["source_read"])
+        self.assertEqual(r["paired_checks"], 1)

@@ -31,6 +31,9 @@ def summary(project):
     result["roles"] = dict(Counter(j.get("research_role", "manual") for j, _ in rows))
     from research_state import state_dir
     history = read(state_dir(project) / "collaboration.json", [])
+    result["coalesced_extra_rows"] = sum(max(0,(h.get("added_rows") or 0)-1) for h in history)
+    result["evidence_hits"] = dict(Counter(x["tool"] for j,_ in rows for x in j.get("reads",[]) if x.get("hits")))
+    result["measured_cached_tokens"] = sum(p.get("turn_usage",{}).get("cached_input_tokens",0) for _,p in rows)
     result["decisions"] = dict(Counter(h["decision"] for h in history if h.get("decision")))
     for key in ("profile", "verification", "suggested", "observed_effective"):
         result[key] = dict(Counter(str(p.get(key) or "unknown") for _, p in rows))

@@ -103,6 +103,20 @@ def load_cluster_config() -> tuple[dict[str, Any], bool]:
     return base, False
 
 
+def autonomous_tools() -> bool:
+    """Machine-local consent for unattended commands. Never inherited from project data."""
+    # An unrestricted host process cannot confine itself to one user of a shared UID.
+    if get_runtime_profile().isolated_mode or _detect_default_isolated_root() is not None:
+        return False
+    try:
+        file = HUB_ROOT / "config/autonomy.local.json"
+        if file.resolve() != file or HUB_ROOT != Path(__file__).resolve().parents[1]:
+            return False
+        return json.loads(file.read_text()).get("full_access") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class RuntimeProfile:
     """Resolved isolation & runtime directory layout."""
 

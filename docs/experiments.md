@@ -42,7 +42,7 @@ python3 scripts/log_experiment.py --project-dir "$P" \
 - 在 `--notes` 记录实际集群、分区、节点、作业 ID 和卡数。另一集群记作 `democluster-i:ai/<node>`。作业 ID 按集群区分，投递和撤单遵守[集群流程](../plugins/auto-research/skills/auto-research/references/cluster_gpu_storage.md)。
 - 一个实验 ID 对应一行。不得用同一 ID 改写结果。可用 `--run-id` 标明执行尝试，`--gpu-hours` 登记成本，重复 `--evidence-file` 绑定多份证据。需要单独验证的种子和重跑请分别使用新实验 ID，避免多个执行回执导致归属不明。
 - 调度出的试验须用 `--parent-id` 指向候选，`--tier` 与候选的 `subset` 或 `full` 一致。`--decision` 记录单次结果。跨实验的科学判断另用 `verdict` 提交。
-- 有效台账变更可触发只读分析，可能消耗 Codex 额度。用 `python3 scripts/log_experiment.py --project-dir "$P" --summary` 查看统计。历史标签的计数不能替代当前版本调度器返回的 `winners`。
+- 有效台账变更可触发批次分析，可能消耗 Codex 额度。用 `python3 scripts/log_experiment.py --project-dir "$P" --summary` 查看统计。历史标签的计数不能替代当前版本调度器返回的 `winners`。
 
 ## 提交决定
 
@@ -65,3 +65,16 @@ python3 scripts/hypothesis_ctl.py reserve --project-dir "$P" \
 | `close` | 提供 `reason` 结束探索。先处理未收任务。 |
 
 每个目标版本上限为四轮探索、两次工程修复。`discovery_gpu_hours` 可限制候选的预计总成本。连续两次 `negative` 或 `inconclusive` 会触发独立质疑，在剩余预算内最多再做一次判别实验。不能用改名、重复结果或历史 `keep` 补足胜者数。
+
+## 实验血缘
+
+登记前用 `--parent-id` 指定准确的已有实验或假设 ID。没有父项时保留默认值。未知父项和循环会被拒绝。
+
+同一配置的重评若误写了父 ID，可在写入进程空闲且目标未完成时预览修复。用 `CHILD` 表示重评实验，`PARENT` 表示正确的历史实验。错误父 ID 和正确父 ID 的实验编号必须一致。
+
+```bash
+python3 scripts/repair_lineage.py --project-dir "$P" \
+  --exp-id "$CHILD" --parent-id "$PARENT"
+```
+
+核对 13 列台账、唯一的历史配置、当前目标下的执行记录和全部已登记产物的哈希。确认后将预览的 `token` 保存为 `TOKEN`，在相同命令后追加 `--apply "$TOKEN"`。修复同步更新台账和私有执行记录中的父 ID，保留原始备份与变更摘要，指标保持不变。输入变化后重新预览。台账监听已开启时，改动可能触发新一批分析。
