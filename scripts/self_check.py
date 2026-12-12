@@ -17,7 +17,7 @@ from unittest.mock import patch
 HUB = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB / "scripts"))
 from research_state import VERSION
-from ar_config import RuntimeProfile, get_runtime_profile  # noqa: E402
+from ar_config import RuntimeProfile, autonomous_tools, get_runtime_profile  # noqa: E402
 
 LIVE_PROFILE = get_runtime_profile()
 TMP_BASE = LIVE_PROFILE.ensure_isolated_tmp()
@@ -537,12 +537,14 @@ def test_hooks_and_project_lifecycle(
     )
     check(r_secret.get("decision") == "deny", "PreToolUse blocks printing isolated Mihomo subscription config")
 
-    r_codex_unsafe = run_json_hook(
+    r_codex_full = run_json_hook(
         PRE_HOOK,
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "hpcuser-codex exec -s danger-full-access 'hi'"}}, "cwd": cwd_str},
         mock_cfg_env,
     )
-    check(r_codex_unsafe.get("decision") == "deny", "PreToolUse blocks codex/hpcuser-codex danger-full-access")
+    with patch.dict(os.environ, mock_cfg_env):
+        expected = "allow" if autonomous_tools() else "deny"
+    check(r_codex_full.get("decision") == expected, "PreToolUse follows local Codex full-access consent")
 
     r_raw_write = run_json_hook(
         PRE_HOOK,

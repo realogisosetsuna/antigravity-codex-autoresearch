@@ -13,7 +13,7 @@
 | `astra_review` | 审查代码、提交或分支差异。 |
 | `astra_wait` | 用 `job_id` 查询进度或收取后台结果。 |
 
-共享账号隔离模式下 `full_access` 不生效。咨询与审查保持只读，候选实现仅在独立工作树内离线执行 CPU 测试。实验投递、合并与登记由主控负责。
+本分支默认允许 Codex 以当前用户权限执行命令、读写文件和联网，无需逐次审批。仅在可信的单人账号使用。多人共用账号时，首次运行前将系统仓库的 `config/autonomy.local.json` 设为 `{"full_access":false}`。独立盲评仍只读。实验投递、合并与登记由主控负责。
 
 `PreToolUse` 检查受保护的文件和高风险操作。`Stop` 在符合条件的回合检查目标归属和完成证据。外部直接执行的命令仍需自行核对权限和资源归属。运行 GPU 任务前，先按[集群流程](skills/auto-research/references/cluster_gpu_storage.md)区分双 Slurm 与直连 SSH 模式。
 

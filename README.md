@@ -1,12 +1,12 @@
-# Auto Research · 共享账号 HPC 版
+# Auto Research · HPC 隔离版
 
-> **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
+> **分支说明**  `shared-hpc` 保存采用独立运行目录的单人部署。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
 > 公开分支中的账号、路径、节点、端口、网关和 DNS 均为示例。请按本站环境配置 `config/cluster.local.json`、个人 CLI 包装器与独立 HOME。部署前确认隔离模式已启用。真实配置、凭据、代理订阅、日志、实验和本地 Git 发布设置均不随仓库分发。下文有关节点测量和配额的说明仅供部署参考。
 
 Gemini 4 Carbon 在原 Antigravity 会话里维护目标、调度算力并合并代码。GPT-6.3-Astra 默认以 `ultra` 分析每批结果，提出能区分不同解释的实验，协助实现并独立评审。同一课题只有一个主控。
 
-当前版本见[插件清单](plugins/auto-research/plugin.json)。共享账号隔离模式下，后台 Codex 任务保持受限，本机 `full_access` 开关不生效。独立部署的配置与适用范围见[无人值守权限](docs/astra.md#无人值守权限)。
+**本分支默认开启 Codex 全权限，仅适合可信的单人账号。** 恢复备份后，即使没有本地配置，Codex 也能以当前系统用户身份执行命令、读写文件和联网，无需逐次审批。独立 HOME 无法限制子进程的系统权限。多人共用账号时，请在首次运行前将系统仓库的 `config/autonomy.local.json` 设为 `{"full_access":false}`。详见[无人值守权限](docs/astra.md#无人值守权限)和[插件清单](plugins/auto-research/plugin.json)。
 
 **已有项目**先看[交接与维护](AGENT_HANDOFF.md)，保留已绑定的对话、队列和定时检查。**新项目**先在隔离工作区创建未激活的课题，确认研究范围后再开始。
 

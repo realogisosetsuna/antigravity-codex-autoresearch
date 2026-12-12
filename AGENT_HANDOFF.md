@@ -22,6 +22,8 @@ python3 scripts/watch_results.py --project-dir "$P" --status
 
 ## 安装到新节点
 
+**先核对 Codex 权限。** 本分支从备份恢复时默认开启全权限，包括启用隔离目录的安装。多人共用账号时，首次启动前在系统仓库的 `config/autonomy.local.json` 写入 `{"full_access":false}`。删除该文件会恢复全权限。详见[权限说明](docs/astra.md#无人值守权限)。
+
 共用账号须先配置个人工作区、独立 HOME、两个 CLI 和个人包装器，核对[隔离配置示例](config/cluster.shared_hpc.example.json)与[共享节点架构](docs/SHARED_NODE_ARCHITECTURE.md)。公开示例中的目录、账号、节点、端口、网关和包装器名称需替换为本站值。在 `login01`，使用 `hpcuser-agy`、`hpcuser-codex` 和隔离的 `tmux -L hpcuser_ar`。不要将配置、缓存、凭据或启动器写到共享 HOME。已有同名启动器或权限配置时先备份。维护机需同时注意[发布钩子](#双版本维护)。
 
 ```bash

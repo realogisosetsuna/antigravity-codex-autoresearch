@@ -3,8 +3,8 @@
 
 Zero third-party dependencies (Python 3.10+ stdlib only).
 Runs under Antigravity's host Language Server (`ls_core`) outside the terminal sandbox,
-with explicit installation-level consent for autonomous tools and separate blind review.
-Shared HPC stays sandboxed. GPT-6.3-Astra uses ultra by default.
+with installation-level policy for autonomous tools and separate blind review.
+This single-user backup defaults to full access. GPT-6.3-Astra uses ultra by default.
 
 Architecture:
 - Independent per-call context budgets, automatic selection and resume continuity.
@@ -20,7 +20,8 @@ Architecture:
   - Resolves isolated native static Rust `codex` ELF staged on node-local ext4 (~15ms startup vs 4.3s Lustre Node ESM).
   - Pins `sqlite_home` and `log_dir` to dedicated per-owner node-local ext4 (`/var/tmp/<owner>-ar-<uid>-<ns>/codex-sqlite`)
     with `--no-daemon`, avoiding Lustre SQLite `SIGBUS` and 220+ MB interactive SQLite snapshot lock contention.
-  - Enforces `allowed_write_roots` and keeps temp files strictly inside `<HUB_ROOT>/.runtime/tmp` (`0700`).
+  - Checks requested working directories against `allowed_write_roots` and uses `<HUB_ROOT>/.runtime/tmp` (`0700`).
+    These checks cannot confine a full-access subprocess.
 """
 
 from __future__ import annotations
@@ -129,9 +130,11 @@ def find_codex_bin(prof: RuntimeProfile | None = None) -> str:
     return p.resolve_codex_native_bin()
 
 
-def prepare_codex_exec_flags(prof: RuntimeProfile) -> list[str]:
+def prepare_codex_exec_flags(prof: RuntimeProfile, *, full: bool = False) -> list[str]:
     """Build low-overhead, Lustre-safe Codex runtime flags."""
-    flags = ["--no-daemon", "-c", "features.apps=false"]
+    flags = ["--no-daemon"]
+    if not full:
+        flags.extend(["-c", "features.apps=false"])
     if prof.use_node_local_sqlite:
         local_base = prof.ensure_node_local_dir()
         sqlite_dir = local_base / "codex-sqlite"
@@ -473,7 +476,7 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
-        *prepare_codex_exec_flags(prof),
+        *prepare_codex_exec_flags(prof, full=full),
         "exec",
         "-m",
         model,
@@ -570,7 +573,7 @@ def handle_astra_code(args: dict[str, Any], progress_token: Any = None, *, reser
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
-        *prepare_codex_exec_flags(prof),
+        *prepare_codex_exec_flags(prof, full=full),
         "exec",
         "-m",
         model,
@@ -633,16 +636,16 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
         return err or "Invalid cwd", True
 
     project = runtime.project_root(cwd)
-    if control_path(project, GOAL).is_file():
+    goal_path = control_path(project, GOAL)
+    full = autonomous_tools() and args.get("writable") is not False
+    if goal_path.is_file():
         info = windows.previous(runtime.client_scope()[0], project, thread_id)
-        if (not info.get("window") or info.get("goal_revision") != version(read(control_path(project, GOAL)))
+        if (not info.get("window") or info.get("goal_revision") != version(read(goal_path))
                 or info.get("research_role") or info.get("model") != run_settings(args)[0]):
             return "Start a fresh consultation with a handoff. This thread is untracked, private, or from a different goal/model.", True
         if args.get("writable") and not info.get("sandbox_mode","").startswith(("workspace-write","danger-full-access")):
             return "Cannot resume a read-only research thread as writable.", True
-    full = (autonomous_tools() and args.get("writable") is not False
-            and control_path(project, GOAL).is_file()
-            and info.get("sandbox_mode", "").startswith("danger-full-access"))
+        full = full and info.get("sandbox_mode", "").startswith("danger-full-access")
     writable = full or bool(args.get("writable", False))
     sandbox_mode = "danger-full-access" if full else "workspace-write" if writable else "read-only"
     if writable:
@@ -666,7 +669,7 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
-        *prepare_codex_exec_flags(prof),
+        *prepare_codex_exec_flags(prof, full=full),
         "exec",
         "resume",
         "-m",
@@ -722,7 +725,7 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
         last_msg = tmp / "last_message.md"
         cmd = [
             codex_bin,
-            *prepare_codex_exec_flags(prof),
+            *prepare_codex_exec_flags(prof, full=full),
             "exec",
             "review",
             "-m",

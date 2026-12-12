@@ -114,8 +114,8 @@ def launch(project, role, prompt, key, thread=None, schema=None, prepared=None):
     binary = bridge.find_codex_bin(prof)
     tmp = Path(tempfile.mkdtemp(prefix="research-", dir=prof.ensure_isolated_tmp()))
     last = tmp / "result.txt"
-    cmd = [binary, *bridge.prepare_codex_exec_flags(prof), "exec"] + (["resume"] if thread else [])
     full = role in ("analysis", "design", "challenge") and autonomous_tools()
+    cmd = [binary, *bridge.prepare_codex_exec_flags(prof, full=full), "exec"] + (["resume"] if thread else [])
     cmd += [
         "--skip-git-repo-check",
         "-m",
@@ -149,6 +149,8 @@ def launch(project, role, prompt, key, thread=None, schema=None, prepared=None):
     }
     if role in ("analysis", "design", "challenge"):
         pack, context = prepared or prepare(project, read(control_path(project, GOAL), {}), role)
+        # A prepared snapshot may predate a change in installation consent.
+        pack = dict(pack, soft_budget=full)
         save(tmp / "evidence.json", pack)
         server = (
             "mcp_servers.evidence={command="
