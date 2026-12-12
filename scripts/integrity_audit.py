@@ -30,7 +30,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import get_runtime_profile, project_path  # noqa: E402
+from ar_config import control_path, get_runtime_profile, project_path  # noqa: E402
 from research_state import evidence, read, save, GOAL
 from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
 from log_experiment import parse_ledger  # noqa: E402
@@ -346,7 +346,7 @@ def main() -> int:
     out_path = project_path(args.output or (proj_dir / "runs" / "integrity_audit_report.json"), write=True)
     manuscripts = discover_manuscripts(proj_dir, args.manuscript)
 
-    goal = read(project_path(proj_dir / GOAL), {})
+    goal = read(control_path(proj_dir, GOAL), {})
     gates = goal.get("quality_gates", {})
     before = evidence(proj_dir, args.manuscript)
     i1 = audit_i1_scores(proj_dir, args.repro_cmd, args.strict_clean_git)

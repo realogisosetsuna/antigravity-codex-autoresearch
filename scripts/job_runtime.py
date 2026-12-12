@@ -14,6 +14,16 @@ import time
 from uuid import uuid4
 
 
+def has_goal(folder):
+    # This module also runs standalone on remote workers without the hub package.
+    state = folder / "state"
+    controls = state / "auto-research"
+    return (folder / "RESEARCH_GOAL.json").is_file() or (
+        not state.is_symlink() and not controls.is_symlink()
+        and (controls / "RESEARCH_GOAL.json").is_file()
+    )
+
+
 def identity(pid):
     try:
         parts = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -64,7 +74,7 @@ def legacy_member(pid, project, source, *, isolated=False):
     """Old workers may run from a shared directory. Do not log process arguments."""
     proc = Path("/proc") / str(pid)
     cwd = (proc / "cwd").resolve(strict=True)
-    roots = [project] if (project / "RESEARCH_GOAL.json").is_file() else []
+    roots = [project] if has_goal(project) else []
     if source:
         roots.append(Path(source))
     if any(cwd.is_relative_to(root) for root in roots):
@@ -201,7 +211,7 @@ def launch(root, cfg, notify):
     cwd = scoped(cfg, Path(cfg["workdir"] or ".").resolve(strict=True), write=True)
     project = next((p for p in (cwd, *cwd.parents)
                     if (not cfg.get("workspace") or p.is_relative_to(cfg["workspace"]))
-                    and (p / "RESEARCH_GOAL.json").is_file()), cwd)
+                    and has_goal(p)), cwd)
     group = cfg.get("project") or str(project)
     log = (cwd / cfg["log"]).absolute() if notify else None
     pidfile = (cwd / cfg["pid_file"]).absolute() if notify else None

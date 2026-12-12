@@ -5,7 +5,7 @@ import math
 import re
 import statistics
 from pathlib import Path
-from ar_config import project_path
+from ar_config import control_path, project_path
 import research_cycle as astra
 from hypothesis_ctl import require, obj, STR, NUM, trial_by_id, positive
 from research_state import (
@@ -173,7 +173,7 @@ def vote_report(p, g, book):
 def peer(p, args):
     p = project_path(p, write=True)
     with exclusive(state_dir(p) / ".reviews.lock"):
-        g = read(project_path(p / GOAL))
+        g = read(control_path(p, GOAL))
         require(
             g.get("active") and not g.get("completed") and not g.get("paused"),
             "inactive review",
@@ -361,7 +361,7 @@ def estimate(p, rev, spec):
 
 def attribution(p, claims, write=True):
     p = project_path(p, write=True)
-    g = read(project_path(p / GOAL))
+    g = read(control_path(p, GOAL))
     sig = bound(p)
     require(
         claims and len({s["claim"] for s in claims}) == len(claims),

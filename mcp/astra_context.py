@@ -158,6 +158,8 @@ def decide(args, model, prompt, project, owner, thread=None):
         if "context_profile" in args and selected in ("standard", "extended") and pinned != cap[selected]:
             raise ValueError("Window change on resume requires a handoff to a new thread")
         if type(pinned) is int and 0 < pinned <= cap["extended"]:
+            if estimate > pinned * cap["percent"] // 100:
+                raise ValueError("Resume exceeds capacity. Use a fresh handoff or split evidence.")
             plan.update(requested_window=pinned, reason="preserve_thread")
         else:
             plan.update(reason="untracked_thread_inherits_cli")
@@ -297,5 +299,7 @@ def finish(state, usage):
     if state["state"] == "SUCCEEDED":
         save(
             thread_file(state["owner"], state["project"], thread),
-            dict(window=pinned, history_tokens=plan.get("history_tokens"), model=state["model"]),
+            dict(window=pinned, history_tokens=plan.get("history_tokens"), model=state["model"],
+                 research_role=state.get("research_role"), goal_revision=state.get("goal_revision"),
+                 sandbox_mode=state.get("sandbox_mode")),
         )

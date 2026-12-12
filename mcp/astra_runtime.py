@@ -17,9 +17,9 @@ from pathlib import Path
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from ar_config import get_runtime_profile, project_path
+from ar_config import control_path, get_runtime_profile, project_path
 import astra_context as windows
-from research_state import GOAL, VERSION, now, private_root, read, save, version
+from research_state import bound_project, HUB_ROOT, GOAL, VERSION, now, private_root, read, save, version
 
 
 def identity(pid):
@@ -44,16 +44,31 @@ def project_root(cwd):
     for d in (p, *p.parents):
         if profile.enforce_write_boundary and not any(d.is_relative_to(root) for root in profile.allowed_write_roots):
             break
-        if (d / GOAL).is_file():
-            project_path(d / GOAL)
+        if control_path(d, GOAL).is_file():
             return d
     return p
+
+
+def client_project(parent, cwd):
+    root = project_root(cwd)
+    profile = get_runtime_profile()
+    if root not in (HUB_ROOT, profile.workspace_root):
+        return root
+    # An explicit resume ID survives a CLI or MCP restart. Never guess a project.
+    try:
+        args = Path(f"/proc/{parent}/cmdline").read_bytes().split(b"\0")
+        if Path(os.fsdecode(args[0])).name != "agy":
+            return root
+        owner = args[args.index(b"--conversation") + 1].decode()
+    except (OSError, ValueError, IndexError):
+        return root
+    return bound_project(owner) or root
 
 
 def client_scope():
     parent = os.getppid()
     try:
-        root = project_root(Path(f"/proc/{parent}/cwd").resolve(strict=True))
+        root = client_project(parent, Path(f"/proc/{parent}/cwd").resolve(strict=True))
     except (OSError, ValueError):
         # A client launched outside our workspace has no project ownership there.
         try:
@@ -90,7 +105,7 @@ def submit(meta, env, config):
         owner=owner,
         client=client,
         project=str(project),
-        goal_revision=version(read(project / GOAL, {})),
+        goal_revision=version(read(control_path(project, GOAL), {})),
         created=now(),
         state="QUEUED",
         created_epoch=time.time(),
@@ -369,6 +384,17 @@ def worker(folder):
     finally:
         state.update(finished=now(), heartbeat=now())
         save(folder / "state.json", state)
+        if state.get("research_role")=="analysis" and state["state"]=="SUCCEEDED":
+            # A newer batch can arrive while the only project analysis is running.
+            # The same project lock and batch digest prevent self-replay.
+            try:
+                from research_cycle import scope, notify
+                p=Path(state["project"])
+                g=read(control_path(p, GOAL),{})
+                if version(g)==state["goal_revision"] and scope(p,g)!=state["batch_key"]:
+                    notify(p)
+            except (ImportError,ValueError,OSError):
+                pass
         if cfg.get("tmpdir"):
             shutil.rmtree(cfg["tmpdir"], ignore_errors=True)
 

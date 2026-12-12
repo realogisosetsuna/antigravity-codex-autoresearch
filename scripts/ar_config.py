@@ -456,6 +456,23 @@ _BOOTSTRAP_PROFILE = RuntimeProfile(_read_json_if_exists(HUB_ROOT / "config" / "
 USER_HOME: Path = _BOOTSTRAP_PROFILE.workspace_root
 
 
+def control_path(project: Path, name: str, *, write: bool = False) -> Path:
+    """Keep the ledger in place when a project uses a dedicated state directory."""
+    root = project_path(project, write=write)
+    target = root / name
+    if name in ("RESEARCH_GOAL.json", "HYPOTHESIS_TREE.json"):
+        state = root / "state"
+        control = state / "auto-research"
+        if not state.is_symlink() and (control.is_dir() or control.is_symlink()):
+            if control.is_symlink() or target.exists() or target.is_symlink():
+                raise ValueError("Conflicting or linked research control files")
+            target = control / name
+    result = project_path(target, write=write)
+    if target.is_symlink() or not result.is_relative_to(root):
+        raise ValueError("Expected an in-project regular control file")
+    return result
+
+
 def _print_shell_env() -> int:
     prof = get_runtime_profile()
     pairs = {

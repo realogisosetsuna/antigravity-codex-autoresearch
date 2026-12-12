@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub (`v3.1` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v3.2` — ScientistTwo-Enhanced)
 
 > **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
@@ -69,9 +69,9 @@ python3 scripts/context_report.py --project-dir "$PROJECT" --profile auto --join
 - 可选 `--min-free-gb 50` 指定工作盘余量，重复 `--expect metrics.json` 列出必须新写入的非空文件。用 `check-job --node <node> --pid <pid> --job-id <job_id>` 核对回执。检查输出中 RUNNING 为运行中，SUCCEEDED 为命令与文件检查通过，FAILED 为命令失败，UNCONFIRMED 需复核进度或产物，LOST 需人工确认进程身份。旧 PID 仅查询存活，科学结论另行审计。
 - 直连节点作业记录写入对应隔离工作区或普通用户目录下的 `.local/state/auto-research/cluster`。新建日志文件仅当前用户可读写。保留旧版日志原有权限，未自动迁移。运行状态可能包含研究数据，请勿公开。
 
-## v2.1 兼容升级
+## v3.2 存量切换与结项
 
-新项目使用版本化目标与严格结项检查。已有项目默认保留旧版 Stop 行为。按需在本地创建 Git 忽略的 `config/research.local.json`，键为项目真实绝对路径，值为 `legacy`、`shadow` 或 `enforce`。Shadow 模式沿用旧的 Stop 决策，仅向私有目录记录新版判断。不要直接改写历史台账。
+所有项目执行 enforce。旧的 research.local.json 不能再切换模式。主控在原项目目录调用 astra_cycle 读取当批结果和调度动作。新分析使用 submit=true，阅读后提供 job_id、ack、reason。新建项目应在激活时绑定 conversation_id。只在批准的项目上启用自动调用，分析会消耗 Codex 额度。
 
 ```bash
 python3 scripts/project_doctor.py --project-dir "$PROJECT"

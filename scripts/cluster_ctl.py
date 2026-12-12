@@ -37,7 +37,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import RuntimeProfile, load_cluster_config, project_path  # noqa: E402
+from ar_config import control_path, RuntimeProfile, load_cluster_config, project_path  # noqa: E402
 
 CLUSTER_CFG, _ = load_cluster_config()
 PROFILE = RuntimeProfile(CLUSTER_CFG)
@@ -1000,7 +1000,7 @@ def cmd_managed_job(args: argparse.Namespace) -> int:
         cwd = Path.cwd()
         local = next((p for p in (cwd, *cwd.parents)
                       if (not PROFILE.isolated_mode or p.is_relative_to(PROFILE.workspace_root))
-                      and (p / "RESEARCH_GOAL.json").is_file()), None)
+                      and control_path(p, "RESEARCH_GOAL.json").is_file()), None)
         cfg.update(project=str(local) if local else None,
                    broker=bool(RESERVE_HOST and args.node == RESERVE_HOST),
                    status=RESERVE_STATUS, control=RESERVE_CTL,

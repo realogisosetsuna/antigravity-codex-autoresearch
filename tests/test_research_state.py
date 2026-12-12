@@ -14,7 +14,7 @@ from ar_config import get_runtime_profile
 import research_state as state
 import stop_goal_gate as gate
 import integrity_audit as audit
-from log_experiment import HEADER_V1
+from log_experiment import HEADER_V2
 
 
 class ResearchStateTests(unittest.TestCase):
@@ -37,12 +37,12 @@ class ResearchStateTests(unittest.TestCase):
         self.assertEqual(r.returncode, rc, r.stdout+r.stderr)
         return r.stdout
 
-    def test_shadow_no_project_mutation(self):
+    def test_obsolete_override_cannot_bypass_strict_gate(self):
         self.assertIsNotNone(gate.evaluate_goal(self.goal))
         self.cfg["research_mode"] = "shadow"
         state.save(self.goal, self.cfg)
         before = self.goal.read_bytes()
-        self.assertIsNone(gate.evaluate_goal(self.goal))
+        self.assertIsNotNone(gate.evaluate_goal(self.goal))
         d = state.state_dir(self.p)
         self.assertFalse(state.read(d/"status.json")["candidate_ready"])
         self.assertEqual(self.goal.read_bytes(), before)
@@ -59,7 +59,7 @@ class ResearchStateTests(unittest.TestCase):
 
     def test_replayed_attempts_and_malformed_rows(self):
         ledger = self.p / state.LEDGER
-        ledger.write_text("\t".join(HEADER_V1)+"\n")
+        ledger.write_text("\t".join(HEADER_V2)+"\n")
         for run in ("1","1","2"):
             self.cli("log_experiment", *self.cmd, "--run-id", run)
         self.assertEqual(len(ledger.read_text().splitlines()), 2)

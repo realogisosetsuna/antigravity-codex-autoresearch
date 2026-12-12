@@ -86,6 +86,24 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(error, msg)
         return re.search(r"\d{8}_\d{6}_astra_consult_[0-9a-f]+", msg)[0]
 
+    def test_real_detached_analysis_transport(self):
+        import research_cycle as c
+        from research_state import save, GOAL, LEDGER
+        save(self.p/GOAL,dict(active=True,conversation_id="x",goal_version=1,
+                               objective="study",codex_collaboration=True))
+        (self.p/LEDGER).write_text((ROOT/"templates"/LEDGER).read_text())
+        first=c.cycle(self.p,submit=True)
+        self.assertIn("job_id",first)
+        for _ in range(60):
+            result=c.cycle(self.p)
+            if result["status"]!="pending":
+                break
+            time.sleep(.1)
+        self.assertEqual(result["status"],"ready",result)
+        self.assertIn("study",result["analysis"])
+        self.assertEqual(c.cycle(self.p,ack="adapt",reason="control",job_id=first["job_id"])["status"],"recorded")
+        self.assertEqual(c.notify(self.p),"")
+
     def test_reload_progress_isolation(self):
         job = self.submit("delayed")
         path = rt.private_root() / "jobs" / job / "state.json"

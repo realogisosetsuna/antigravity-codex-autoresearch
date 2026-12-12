@@ -5,7 +5,7 @@ import json
 import math
 import re
 from pathlib import Path
-from ar_config import project_path
+from ar_config import control_path, project_path
 import research_cycle as astra
 from research_state import (
     GOAL,
@@ -165,7 +165,7 @@ def budget(t, e, g):
 
 
 def trial_by_id(p, exp_id, revision):
-    _, rows = parse_ledger(p / LEDGER)
+    _, rows = parse_ledger(project_path(p / LEDGER))
     found = [r for r in rows if r["exp_id"] == exp_id]
     require(len(found) == 1, "need a unique ledger record")
     row = found[0]
@@ -217,7 +217,7 @@ def inspect(p, t, e, g):
 
     if not g.get("active") or g.get("completed") or g.get("paused"):
         return action("closed")
-    if g.get("approved_queue"):
+    if g.get("approved_queue") and not e.get("queue_conclusion"):
         return action("harvest", queue=g["approved_queue"])
     pending = [
         c
@@ -350,13 +350,30 @@ def record(p, e, b, data):
     e["events"].append(dict(data, at=now()))
 
 
+def verify_queue(p, g):
+    """An imported running queue may require specific, project-local completion receipts."""
+    checks = g.get("queue_completion", {})
+    if not checks:
+        return
+    if checks.get("experiment_id"):
+        trial_by_id(p, checks["experiment_id"], version(g))
+    for rule in checks.get("receipts", []):
+        path = project_path(p / rule["file"])
+        require(path.is_relative_to(p) and path.is_file(), "missing queue receipt")
+        receipt = read(path)
+        required = rule["equals"]
+        require(isinstance(receipt, dict) and isinstance(required, dict) and required
+                and all(k in receipt and digest(receipt[k]) == digest(v) for k, v in required.items()),
+                "incomplete queue receipt")
+
+
 def control(project, op="next-wave", token=None, data=None):
     writing = op != "next-wave"
     p = project_path(project, write=writing)
-    path = project_path(p / TREE, write=writing)
+    path = control_path(p, TREE, write=writing)
     if writing:
         require(not (p / TREE).is_symlink(), "expected a regular hypothesis tree")
-    goal_path = project_path(p / GOAL)
+    goal_path = control_path(p, GOAL)
     folder = state_dir(p)
     with exclusive(project_path(folder / ".tree.lock", write=True)), exclusive(
         project_path(folder / ".ledger.lock", write=True)
@@ -425,6 +442,25 @@ def control(project, op="next-wave", token=None, data=None):
         elif op == "verdict":
             require(action == "wait", "no pending test")
             record(p, e, view["budget"], data)
+        elif op == "finish-queue":
+            require(
+                action == "harvest"
+                and data["reason"].strip()
+                and data["outstanding"] == 0,
+                "resolve the queue before discovery",
+            )
+            verify_queue(p, g)
+            require(astra.resolved(p, g), "read the current Astra decision first")
+            reports = g.get("evidence_files", [])
+            require(
+                reports and all(fingerprint(p / k) for k in reports),
+                "record a conclusion in the approved reports",
+            )
+            e["queue_conclusion"] = dict(
+                reason=data["reason"],
+                at=now(),
+                reports={k: fingerprint(p / k) for k in reports},
+            )
         elif op == "close":
             require(
                 action not in ("wait", "closed", "harvest") and data["reason"].strip(),
@@ -434,7 +470,7 @@ def control(project, op="next-wave", token=None, data=None):
         else:
             raise ValueError("unknown operation")
         require(
-            key == astra.scope(p, read(project_path(p / GOAL))), "evidence changed while deciding"
+            key == astra.scope(p, read(control_path(p, GOAL))), "evidence changed while deciding"
         )
         t["revision"] += 1
         save(path, t)
@@ -459,7 +495,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "op",
-        choices=("next-wave", "generate", "collect", "reserve", "verdict", "close"),
+        choices=(
+            "next-wave",
+            "generate",
+            "collect",
+            "reserve",
+            "verdict",
+            "finish-queue",
+            "close",
+        ),
     )
     parser.add_argument("--project-dir", type=Path, required=True)
     parser.add_argument("--token")

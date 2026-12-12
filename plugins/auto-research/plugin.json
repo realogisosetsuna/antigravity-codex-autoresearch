@@ -1,10 +1,10 @@
 {
   "name": "auto-research",
   "displayName": "Auto Research & Astra Bridge",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "author": "realogisosetsuna",
   "repository": "https://github.com/realogisosetsuna/antigravity-codex-autoresearch",
-  "description": "ScientistTwo-enhanced autonomous research system pairing Gemini 4 Carbon (Antigravity) with GPT-6.3-Astra (Ultra by default, Persistent on request) via Codex MCP for two-fidelity dual-pool discovery, Occam's-razor attribution ablations, programmatic paper drafting, cross-family rebuttal-by-experiment loops, 4-pillar CoE integrity audits, and multi-node GPU scheduling.",
+  "description": "Versioned research orchestration with Carbon and GPT-6.3-Astra. Evidence batches trigger Astra analysis, followed by bounded experiment design, controlled attribution and independent review.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Initialize a new Auto Research project from my survey/plan Markdown documents and draft RESEARCH_PLAN.md",

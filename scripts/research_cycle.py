@@ -6,7 +6,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from ar_config import HUB_ROOT, get_runtime_profile, project_path
+from ar_config import control_path, HUB_ROOT, get_runtime_profile, project_path
 from research_state import (
     GOAL,
     LEDGER,
@@ -163,14 +163,17 @@ def reusable(p, r, entry, prompt):
     past = bridge.windows.previous(str(p), p, thread)
     if past.get("model") != MODEL or not past.get("history_tokens"):
         return None
-    plan = bridge.windows.decide(
-        {"context_budget": {"requires_joint_context": True, "tool_tokens": 0}},
-        MODEL,
-        prompt,
-        p,
-        str(p),
-        thread,
-    )
+    try:
+        plan = bridge.windows.decide(
+            {"context_budget": {"requires_joint_context": True, "tool_tokens": 0}},
+            MODEL,
+            prompt,
+            p,
+            str(p),
+            thread,
+        )
+    except ValueError:
+        return None
     if (
         plan.get("expected_effective")
         and plan["estimated_tokens"] < 0.70 * plan["expected_effective"]
@@ -184,13 +187,18 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
     folder = state_dir(p)
     file = folder / "collaboration.json"
     with exclusive(folder / ".cycle.lock"):
-        g = read(project_path(p / GOAL), {})
+        g = read(control_path(p, GOAL), {})
         if not (
             g.get("active")
             and g.get("codex_collaboration") is True
             and g.get("conversation_id")
         ) or g.get("paused"):
             return {"status": "inactive"}
+        baseline = g.get("imported_ledger_sha256")
+        if baseline and baseline == fingerprint(p / LEDGER) and not g.get("completed"):
+            if ack:
+                raise ValueError("No post-migration evidence to acknowledge")
+            return {"status": "awaiting_evidence"}
         key = scope(p, g)
         history = read(file, [])
         last = history[-1] if history else {}
@@ -210,15 +218,19 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
                 same
                 and job_id == last["job_id"]
                 and status == "SUCCEEDED"
-                and last.get("decision") in (None,"defer")
+                and last.get("decision") in (None, "defer")
                 and ack in CHOICES
                 and reason.strip()
             ):
                 raise ValueError(
                     "ack requires current successful, unconsumed job ID and reason"
                 )
-            if scope(p, read(project_path(p / GOAL))) != key:
+            if scope(p, read(control_path(p, GOAL))) != key:
                 raise ValueError("evidence changed")
+            if last.get("decision"):
+                last.setdefault("previous_decisions", []).append(
+                    {k: last[k] for k in ("decision", "reason", "at")}
+                )
             last.update(decision=ack, reason=reason, at=now())
             save(file, history)
             snapshot(
@@ -258,7 +270,7 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
             turn=last["turn"] + 1 if thread else 1,
             created=now(),
         )
-        if scope(p, read(project_path(p / GOAL))) != key:
+        if scope(p, read(control_path(p, GOAL))) != key:
             raise ValueError("evidence changed")
         # A lost launch acknowledgement must never silently generate another billable job.
         history.append(entry)
@@ -268,12 +280,25 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
         return dict(status="pending", job_id=entry["job_id"])
 
 
+def resolved(p, g):
+    history = read(state_dir(p) / "collaboration.json", [])
+    if not history:
+        return False
+    entry = history[-1]
+    return bool(
+        entry.get("key") == scope(p, g)
+        and entry.get("decision") in ("accept", "adapt", "reject")
+        and entry.get("reason")
+        and receipt(p, entry)["state"] == "SUCCEEDED"
+    )
+
+
 def notify(p):
     try:
-        if not read(project_path(p / GOAL), {}).get("codex_collaboration"):
+        if not read(control_path(p, GOAL), {}).get("codex_collaboration"):
             return ""
         result = cycle(p, submit=True)
-        if result["status"] in ("inactive", "recorded", "closed"):
+        if result["status"] in ("inactive", "recorded", "closed", "awaiting_evidence"):
             return ""
         return f"Astra {result['status']} {result.get('job_id','')}. Run python3 {HUB_ROOT}/scripts/research_cycle.py --project-dir {p} to read. Record --job-id ID --ack accept|adapt|reject|defer --reason TEXT before a new wave. Harvest approved jobs only. Do not poll in a loop."
     except Exception as e:
@@ -284,11 +309,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-dir", type=Path, required=True)
     parser.add_argument("--submit", action="store_true")
+    parser.add_argument("--event", action="store_true")
     parser.add_argument("--retry", action="store_true")
     parser.add_argument("--ack", choices=CHOICES)
     parser.add_argument("--reason", default="")
     parser.add_argument("--job-id")
     a = parser.parse_args()
+    if a.event:
+        notify(a.project_dir.resolve())
+        raise SystemExit(0)
     print(
         json.dumps(
             cycle(

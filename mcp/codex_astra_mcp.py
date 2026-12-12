@@ -42,7 +42,7 @@ from typing import Any
 
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from ar_config import project_path, RuntimeProfile, get_runtime_profile, load_cluster_config  # noqa: E402
+from ar_config import control_path, project_path, RuntimeProfile, get_runtime_profile, load_cluster_config  # noqa: E402
 
 import astra_runtime as runtime
 import astra_context as windows
@@ -277,6 +277,11 @@ def run_settings(args: dict[str, Any]) -> tuple[str, str, int, int]:
 
 def resolve_cwd(raw_cwd: Any, prof: RuntimeProfile) -> tuple[Path | None, str | None]:
     cwd_str = str(raw_cwd).strip() if raw_cwd else str(prof.workspace_root)
+    if not raw_cwd:
+        owner = runtime.client_scope()[0]
+        if owner not in (str(HUB_ROOT), str(prof.workspace_root)) and Path(owner).is_absolute():
+            if control_path(Path(owner), GOAL).is_file():
+                cwd_str = owner
     p = Path(cwd_str)
     if str(p).startswith("~"):
         p = prof.workspace_root / str(p)[2:] if str(p).startswith("~/") else prof.workspace_root
@@ -373,8 +378,8 @@ def start_codex_job(
     apply_smart_proxy_env(env, prof)
     if prof.use_node_local_sqlite:
         env["CODEX_SQLITE_HOME"] = str(prof.ensure_node_local_dir() / "codex-sqlite")
-    if prompt_stdin and not (audit_extra or {}).get("research_role") and (cwd / GOAL).is_file() and mode(cwd) == "enforce":
-        goal = read(project_path(cwd / GOAL))
+    if prompt_stdin and not (audit_extra or {}).get("research_role") and control_path(cwd, GOAL).is_file() and mode(cwd) == "enforce":
+        goal = read(control_path(cwd, GOAL))
         status = read(state_dir(cwd) / "status.json", {})
         context = {k:goal.get(k) for k in ("goal_version", "objective", "constraints", "current_phase")}
         if status.get("revision") == version(goal):
@@ -613,6 +618,14 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
     if err or cwd is None:
         return err or "Invalid cwd", True
 
+    project = runtime.project_root(cwd)
+    if control_path(project, GOAL).is_file():
+        info = windows.previous(runtime.client_scope()[0], project, thread_id)
+        if (not info.get("window") or info.get("goal_revision") != version(read(control_path(project, GOAL)))
+                or info.get("research_role") or info.get("model") != run_settings(args)[0]):
+            return "Start a fresh consultation with a handoff. This thread is untracked, private, or from a different goal/model.", True
+        if args.get("writable") and not info.get("sandbox_mode","").startswith("workspace-write"):
+            return "Cannot resume a read-only research thread as writable.", True
     writable = bool(args.get("writable", False))
     sandbox_mode = "workspace-write" if writable else "read-only"
     if writable:
@@ -801,14 +814,6 @@ def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple
         return "Invalid linked job.", True
     row = read(folder/"state.json")
     if not row:
-        legacy_path = CALL_LOG_DIR / (job_id + ".json")
-        if legacy_path.is_symlink() or legacy_path.resolve().parent != CALL_LOG_DIR:
-            return "Invalid legacy job.", True
-        legacy = read(legacy_path)
-        if legacy and legacy.get("cwd") and str(runtime.project_root(legacy["cwd"])) == owner:
-            return format_result_markdown("Recovered Astra Result", legacy, Path(legacy["cwd"]),
-                legacy.get("sandbox_mode", "read-only"), legacy.get("reasoning_effort", DEFAULT_EFFORT),
-                str(legacy_path))
         return "No matching job in this project.", True
     if row.get("owner") != owner or row.get("job_id") != job_id:
         return "Job belongs to another project.", True
@@ -1011,7 +1016,31 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
 ]
 
+def handle_astra_cycle(args, progress_token=None):
+    from research_cycle import cycle
+    from hypothesis_ctl import control
+    project = Path(runtime.client_scope()[0])
+    if not control_path(project, GOAL).is_file():
+        return "Start the client in the research project.", True
+    decision = cycle(project, submit=args.get("submit") is True, ack=args.get("ack"),
+                     job_id=args.get("job_id"), reason=args.get("reason", ""))
+    wave = control(project)
+    return json.dumps(dict(release=VERSION, collaboration=decision, scheduler=wave),
+                      ensure_ascii=False), False
+
+
+TOOLS_SCHEMA.append({
+    "name":"astra_cycle",
+    "description":("Read current project evidence analysis and next-wave status after every result batch. "
+                   "Use submit to request missing analysis. After reading, give job_id, ack and reason "
+                   "before new designs or sign-off. Never launches experiments."),
+    "inputSchema":{"type":"object", "additionalProperties":False, "properties":{
+        "submit":{"type":"boolean"}, "job_id":{"type":"string"}, "reason":{"type":"string"},
+        "ack":{"type":"string","enum":["accept","adapt","reject","defer"]}}}
+})
+
 TOOL_HANDLERS = {
+    "astra_cycle": handle_astra_cycle,
     "astra_consult": handle_astra_consult,
     "astra_code": handle_astra_code,
     "astra_resume": handle_astra_resume,
@@ -1086,11 +1115,11 @@ def record_loaded_server():
     """A tools/list receipt proves that the actual client negotiated this release."""
     try:
         parent = os.getppid()
-        project = project_path(Path(f"/proc/{parent}/cwd").resolve(strict=True))
-        goal = read(project_path(project / GOAL), {})
+        project = runtime.client_project(parent, Path(f"/proc/{parent}/cwd").resolve(strict=True))
+        goal = read(control_path(project, GOAL), {})
         receipt = dict(release=VERSION, pid=os.getpid(), client=parent, model=DEFAULT_MODEL,
                        effort=DEFAULT_EFFORT, loaded=now(), cwd=str(project), mode=mode(project, goal))
-        receipt.update(context_policy=windows.policy(runtime.project_root(project)),
+        receipt.update(cycle_enabled="astra_cycle" in TOOL_HANDLERS, context_policy=windows.policy(runtime.project_root(project)),
                        context_limits=windows.limits(DEFAULT_MODEL),
                        context_tools=[t["name"] for t in TOOLS_SCHEMA if "context_profile" in t["inputSchema"]["properties"]])
         save(private_root() / "servers" / f"{parent}.json", receipt)
