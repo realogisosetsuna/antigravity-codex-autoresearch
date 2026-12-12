@@ -1,27 +1,21 @@
-# Auto Research Operating Discipline (Carbon × Astra Ultra, Multi-Node GPU)
+# Auto Research operating rules
 
-When working inside an Auto Research project (any repository containing `RESEARCH_PLAN.md` or `RESEARCH_GOAL.json`, or tasks under the Auto Research hub):
+Apply these rules in the hub and in projects with `RESEARCH_GOAL.json` or `RESEARCH_PLAN.md`.
 
-1. **Closed-Loop Scientific Execution (v3.2)**:
-   - Call hypothesis_ctl.py next-wave before design. Honor harvest, wait, challenge and stop. Never fill quotas or promote historical labels. New trials require a current token and reservation.
-   - Never alter locked evaluation harnesses or test split manifests (`EVAL_PROTOCOL.lock.json`) to inflate metrics.
-   - Record every trial into `EXPERIMENTS.tsv` via `scripts/log_experiment.py` (with `--tier subset|full|ablation|rebuttal`, exact Git SHA, primary + guardrail metrics, and decision). Report matched effects and uncertainty. Never prune or launch a rebuttal solely from an average.
-   - Monitor long local or remote GPU jobs asynchronously via `schedule` + `scripts/cluster_ctl.py check-job` rather than `sleep` loops.
+## Ownership and evidence
 
-2. **Single-Writer Dual-Agent Collaboration (Gemini 4 Carbon + GPT-6.3-Astra `ultra`)**:
-   - You (Gemini 4 Carbon) own the primary working tree, experiment ledger, and cross-node GPU scheduling.
-   - Every evidence batch goes to Codex for independent interpretation and a concrete experiment plan. Read scripts/research_cycle.py --project-dir PROJECT and record --job-id ID --ack accept|adapt|reject|defer --reason TEXT. Keep harvesting approved work. Delegate bounded implementation and tests to astra_code in an isolated worktree, inspect diffs and decide what to integrate. An actor label is never proof of consultation.
-   - Use the `astra` MCP tools with GPT-6.3-Astra. Keep `ultra` for hard questions, result interpretation, attribution and review. The same model and effort defaults apply to `astra_resume` on existing threads.
-   - For cross-paper or multi-run comparisons, supply `context_budget.evidence` estimates and mark `requires_joint_context` only for inseparable comparisons. Omit `context_profile` to honor the project policy. Check the reported window on the receipt. Resume the same thread at its existing size.
-   - Choose `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, a budget and a stop condition. It always runs in the background (up to 7200s). Save its `job_id` and use `astra_wait(job_id="<exact ID>", wait_sec=600)`. After an MCP restart, reconnect from the same project with that ID. Carbon retains GPU scheduling and research direction.
-   - Default to read-only consultation (`astra_consult` / `astra_review`); when delegating code authoring (`astra_code`), keep `use_worktree: true` so Astra edits an isolated Git worktree, then verify and merge cleanly.
-   - Start each handoff with astra_cycle. Consult Astra during routine analysis, competing design and pre-flight review. Include primary results, controls and counterexamples. Keep analysis, design and final review in separate threads. Read and reconcile receipts before proceeding with new work.
+- Carbon owns the main working tree, ledger, merges and compute scheduling. Preserve the bound conversation, approved queue, ongoing jobs and wakeups.
+- Start handoffs and result batches with `astra_cycle`. Read the analysis and record `job_id`, `ack` and a reason. Include counterevidence and limits. An actor label alone cannot establish consultation.
+- Delegate experiment design and bounded implementation with tests to Astra. Use `ultra` for analysis and review, `persistent` only for bounded multi-step work with a stop condition. Keep edits in a separate Git worktree and verify the diff before integration.
+- Keep design and final review in separate threads. Review code with `astra_review` before long or cross-node training. Preserve evaluation locks, frozen inputs and blind-test boundaries.
 
-3. **Multi-Node GPU Scheduling, Standby Reserve SOP & Storage**:
-   - Never echo SSH credentials or subscription secrets to stdout, argv, or logs. Always use `scripts/cluster_ctl.py` (zero-echo SSH built in, configured via `config/cluster.local.json`).
-   - **Standby GPU Reserve SOP (when `RESERVED_BY_US` / `gpu_reserve_24h` is active on a host)**:
-     1. Run `cluster_ctl.py status`: `RESERVED_BY_US` GPUs appear ~100% busy in raw `nvidia-smi` because our standby daemon holds them, and ARE claimable; `EXCLUDED_IN_USE` GPUs belong to active production or other sessions — **never touch another task's `excluded_gpus`**.
-     2. Before launching on a `RESERVED_BY_US` GPU `<ID>`, atomically claim & exempt it with `control.sh acquire --consumer auto_research --gpus <ID>` (never use `stop` or `kill`, never omit `--gpus`, and keep `<ID>` exempted across all rounds of an Auto Research loop).
-     3. Bind explicitly with `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<ID>` (`cluster_ctl.py exec/launch-bg --gpus <ID>` sets both automatically).
-     4. Return borrowed `<ID>` via `control.sh watch --consumer auto_research --gpus <ID>` only after ALL experiment rounds finish (never run `watch --all`).
-   - **Storage & Transfer**: `/mnt/data*` disks are node-local (not shared across hosts); shared NAS mounts are read directly where mounted (frozen raw archives are strictly read-only); use `cluster_ctl.py sync` (`rsync`) to push code to remote nodes and pull metrics/winning checkpoints back. Read `skills/auto-research/references/cluster_gpu_storage.md` before cross-node runs.
+## Scheduling
+
+- Check `hypothesis_ctl.py next-wave` before design. Honor pending validation, approved queues, independent challenges and stop decisions. Reserve a new discovery trial with the current token before execution. A reservation does not allocate compute.
+- Log each result with `log_experiment.py`, including stage, parent, seed, code revision, metrics, guardrails and evidence. Report negative results and uncertainty. Do not promote historical labels, prune by point estimate or train to improve a review score.
+- Save exact job IDs and check results asynchronously. After a disconnect reconcile jobs and artifacts before retrying. Verify the current goal and its required evidence before marking completion.
+
+## Nodes and credentials
+
+- Verify `hostname` and GPU ownership. Use `cluster_ctl.py` and follow the [cluster procedure](../skills/auto-research/references/cluster_gpu_storage.md). Acquire only authorized GPUs for `auto_research`, bind physical IDs and return only those IDs when all work finishes. Never stop the reserve daemon, use a blanket return or touch another consumer’s devices.
+- Check storage and mounts on the target node. Keep frozen sources read-only. Never expose credentials, API keys or subscription URLs in prompts, command arguments, logs or commits.

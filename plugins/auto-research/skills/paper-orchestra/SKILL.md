@@ -1,54 +1,24 @@
 ---
 name: paper-orchestra
 description: >-
-  End-to-end publication & monograph pipeline inspired by ScientistTwo: compiles verified Auto Research
-  experiments into conference-grade LaTeX manuscripts or technical monographs with programmatic tables/figures,
-  honest negative-ablation reporting, independent evidence-bound peer review, and
-  4-pillar CoE Integrity Audits (score reproducibility, eval-lock compliance, zero-hallucination BibTeX, and
-  line-by-line method-code alignment). Activate when converging experiments into a paper, monograph, or rebuttal.
+  Turn verified Auto Research trials into manuscripts, paired attribution analyses,
+  independent reviews, rebuttals and evidence-bound integrity reports.
 ---
 
-# Paper Orchestra & CoE Integrity Runbook (Carbon × Astra Ultra)
+# Prepare a defensible manuscript
 
-Activate this skill whenever transitioning an Auto Research project from exploration into **canonical storyline convergence, paper/monograph drafting, simulated peer-review rebuttal, or final camera-ready auditing**.
+## Match claims to evidence
 
-## 1. Phase A — Attribution Convergence Before Writing (`CANONICAL_STORYLINE.md`)
+- Maintain `CANONICAL_STORYLINE.md`. Tie each claim to experiment IDs, code revision, data, compute budget, guardrails and negative findings. Generate tables and figures from verified outputs.
+- Run `workflows/ablation_attribution_critic.py` with `project_dir` and `claims`. For each claim supply the factor, direction, minimum practical effect and pairs of control and treatment IDs. Require one changed factor per pair. Report paired effects, intervals, missing controls and possible interactions.
+- Ask `astra_review` to check equations against implementation. Carbon records verified mappings in `runs/method_code_alignment.json`. Include `aligned`, `discrepancies` and `mappings` with `claim`, `file`, `start_line` and `end_line`. A valid line range alone cannot prove equivalence.
 
-Never draft prose directly from 100+ raw `EXPERIMENTS.tsv` rows. First converge the scientific truth:
-1. Use workflows/ablation_attribution_critic.py with a claims list. Each claim identifies the factor, direction, minimum practical effect and matched pairs of registered control IDs.
-2. Report paired deltas and interval. If controls or seeds are missing, report uncertainty and narrow the claim. Never prune on a point estimate.
-3. **Honest Cautionary Findings Rule**: Report clean negative ablations and counter-intuitive trade-offs (e.g., where an intuitive geometric/RL heuristic underperforms a simpler baseline) as first-class empirical insights—never cherry-pick or hide them.
+## Review independently
 
-## 2. Phase B — Programmatic Artifact & Manuscript Compilation
+Use `workflows/peer_review_rebuttal_loop.py` with `project_dir`, an approved `manuscript`, evidence-backed `experiments` and `round_idx`. Two fresh read-only Astra threads assess methods and generalization. Collect by calling the same round again after completion.
 
-Whether authoring a LaTeX paper (`paper/main.tex` + `paper/references.bib`) or an ICML/NeurIPS technical monograph (`docs/*.md`):
-1. **Zero Hand-Typed Numbers**: Write a deterministic generator script (`paper/scripts/build_tables_figs.py` or `scripts/render_paper_artifacts.py`) that reads verified JSON/TSV evaluation outputs directly and emits LaTeX tables + 300-DPI vector/PNG figures.
-2. **Verbatim Paper-Faithful Baselines**: Every baseline row must document exact data/compute parity and commit SHA in `CANONICAL_STORYLINE.md`.
-3. **Line-by-Line Method–Code Map (`runs/method_code_alignment.json`)**:
-   - Have `astra_review` verify every equation, loss weight, and algorithm step in the Method section against `src/` and write `runs/method_code_alignment.json`:
-     ```json
-     {
-       "aligned": true,
-       "discrepancies": [],
-       "mappings": [
-         {"claim": "Eq. (3) tangent-projected advantage", "file": "src/engine.py", "start_line": 712, "end_line": 748}
-       ]
-     }
-     ```
+Preserve issue IDs and cite evidence for resolutions. Only a decision-changing evidence gap goes back to the scheduler. Critical issues take priority over the mean. A second round requires revised evidence. After two rounds report the remaining limits or return to design.
 
-## 3. Independent review
+## Verify delivery
 
-Run workflows/peer_review_rebuttal_loop.py with project_dir, manuscript, experiments and round_idx. Poll by rerunning that round after the jobs finish. Two fresh read-only Astra threads inspect methods and generalization. The host verifies receipts and scores. Preserve issue IDs and check changes only in round two. An unresolved critical issue vetoes acceptance. Only a decision-changing evidence gap warrants a candidate for scheduling. Never launch directly from peer feedback.
-
-## 4. Phase D — 4-Pillar CoE Integrity Audit Gate (`integrity_audit.py`)
-
-Before marking `"completed": true` in `RESEARCH_GOAL.json`, run:
-```bash
-python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/integrity_audit.py" \
-  --project-dir <project_dir> --manuscript <paper/main.tex_or_docs/monograph.md> --online
-```
-All four checks in `runs/integrity_audit_report.json` MUST pass:
-- **I1 Score Verification**: Every headline table/claim traces to a logged, reproducible run;
-- **I2 Specification Compliance**: `EVAL_PROTOCOL.lock.json` checksums intact (zero evaluator tampering);
-- **I3 Reference Verification**: `0` undefined `\cite{}` keys and `0` hallucinated arXiv/DOI/BibTeX references verified online;
-- **I4 Method–Code Alignment**: `runs/method_code_alignment.json` confirms `aligned: true` with valid `src/` line ranges.
+Inspect `quality_gates` in the current goal. Run `scripts/integrity_audit.py --project-dir "$P"` from the hub and check the report's `coverage` and `missing` entries. Use approved inputs for reproduction and online verification. Recheck signatures after changes. Disclose unavailable checks, mixed evidence and unsupported claims before requesting sign-off.

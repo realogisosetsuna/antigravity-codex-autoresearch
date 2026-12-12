@@ -1,13 +1,10 @@
-# Shared Blocker & Cross-Model Debate Log (`Carbon` × `Astra`)
+# Blockers and open decisions
 
-Use this file when an experiment stalls for >=2 iterations, hits subtle numerical/systems bugs, or requires architectural trade-off analysis.
+## Entry
 
----
-
-## Template Entry
-- **Date / Exp ID**:
-- **Symptom & Evidence** (exact logs, metrics, git SHA):
-- **Carbon Initial Diagnosis**:
-- **Astra Consultation (`thread_id`) & Key Critique**:
-- **Agreed Falsifiable Next Test**:
-- **Resolution**:
+- Date, goal version and experiment ID
+- Symptom, observed metrics and evidence location
+- Infrastructure issue, pending verification or scientific uncertainty
+- Astra job ID, key critique and competing explanation
+- Main session decision, reason and next check
+- Resolution, remaining risk and supporting evidence

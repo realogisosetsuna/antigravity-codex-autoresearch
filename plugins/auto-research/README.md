@@ -1,10 +1,18 @@
-# Auto Research & Astra Bridge (`auto-research`)
+# Auto Research & Astra Bridge
 
-Native Antigravity plugin bundling everything needed for long-horizon autonomous research with **Gemini 4 Carbon** and **GPT-6.3-Astra (`ultra`)**:
+[插件清单与版本](plugin.json) · [主控规则](rules/AGENTS.md)
 
-- **MCP Server (`astra`)**: Exposes `astra_consult`, `astra_code`, `astra_resume`, `astra_review`, and `astra_wait` backed by local `codex exec` / `codex exec review` (`ultra` effort by default, `timeoutSeconds: 3600`) with enforced `read-only` / `workspace-write` sandboxing and audit logs.
-- Use `ultra` for decisions and independent reviews. Explicit `reasoning_effort="persistent"` launches a bounded multi-step job in the background (7200s cap). Collect it with `astra_wait` and its exact `job_id`.
-- **Lifecycle Hooks (`hooks.json`)**:
-  - `PreToolUse` (`pre_tool_guard.py`): Blocks accidental deletion of configured frozen raw archives or critical roots, blocks echoing credential/subscription secrets, protects standby GPU reserve daemons, and blocks `danger-full-access` Codex invocations.
-  - `Stop` (`stop_goal_gate.py`): Re-enters the research loop once per turn when an active `RESEARCH_GOAL.json` contract is not yet completed.
-- **Rules & Skills**: Always-on scientific ledger & single-writer discipline (`rules/AGENTS.md`) plus on-demand `auto-research` and `astra-collab` runbooks.
+在项目根目录启动 Antigravity。先调用 `auto-research_astra` 提供的 `astra_cycle`，核对 `release`、`collaboration` 和 `scheduler`。其余任务工具显式传入项目绝对路径 `cwd`。
+
+| 工具 | 何时使用 |
+| --- | --- |
+| `astra_cycle` | 读取本批分析与调度状态，按需提交分析或登记判断。 |
+| `astra_consult` | 只读分析指定证据、实验方案或故障。 |
+| `astra_code` | 在独立 Git 工作树实现并测试有明确边界的改动。 |
+| `astra_resume` | 用 `thread_id` 续接同项目、同目标的可用线程。 |
+| `astra_review` | 只读审查代码、提交或分支差异。 |
+| `astra_wait` | 用 `job_id` 查询进度或收取后台结果。 |
+
+`PreToolUse` 检查受保护的文件和高风险操作。`Stop` 在符合条件的回合检查目标归属和完成证据。外部直接执行的命令仍需自行核对权限和资源归属。
+
+按任务选择 [auto-research](skills/auto-research/SKILL.md)、[astra-collab](skills/astra-collab/SKILL.md) 或 [paper-orchestra](skills/paper-orchestra/SKILL.md)。

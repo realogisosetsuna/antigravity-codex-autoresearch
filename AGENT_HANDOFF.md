@@ -1,70 +1,54 @@
-# Agent Handoff & Offline Bootstrap Guide (`auto_research`)
+# 交接与维护
 
-> **面向新节点上的 Antigravity 会话（Agent）**：
-> Auto Research v3.2 由 Carbon 保持主会话，Codex 分析每批结果并参与实验设计。恢复后先用 astra_cycle 核对任务和决策。
+[返回首页](README.md) · [实验调度](docs/experiments.md) · [Codex 任务恢复](docs/astra.md#找回任务)
 
----
+## 接手运行中的项目
 
-## 1. 给新节点 Agent 的标准部署步骤（30 秒到位）
+1. 执行 `hostname` 和 `tmux list-sessions` 确认节点及主会话。若会话还在，用 `tmux attach-session -t ar_demo` 连接。`agy-research -t` 遇到不存在的会话名会新建会话，先核实名称。
+2. 核对项目根目录、`RESEARCH_GOAL.json` 的 `conversation_id`、`goal_version`、当前阶段和批准队列。连接中断不代表训练已停止。原会话已退出时，恢复绑定的对话，避免覆盖原 ID 或重复提交。
+3. 在系统仓库根目录执行[只读巡检](README.md#查看当前状态)。在主会话调用 `astra_cycle`，检查未收回执和最近决定。`harvest` 只处理已批准的队列，`wait` 先核对验证任务。
+4. 交接前按需执行以下命令。`--record` 会写入私有目录中的 `HANDOFF.md` 和 `status.json`，输出的 `private_state` 给出实际路径。交接时保留项目、节点、工作目录、作业 ID、PID 和预期产物。
 
-如果用户将压缩包（`.tar.gz`）或解压后的 `auto_research` 目录交给你，请按以下步骤完成初始化：
-
-### Step 1：确认安装位置并解压（如尚未解压）
-推荐将 `auto_research` 放置在用户主目录或工作区根目录下（例如 `~/auto_research` 或 `/mnt/workspace/$USER/auto_research`）：
 ```bash
-# 若当前收到的是 .tar.gz 压缩包（示例解压至 ~/auto_research）：
-tar -xzf auto_research_*.tar.gz -C ~/
-cd ~/auto_research
+P="$PWD/projects/demo"
+python3 scripts/project_doctor.py --project-dir "$P" --record
 ```
 
-### Step 2：运行一键离线安装脚本（无需 GitHub / 外网）
+私有状态默认在 `~/.local/state/auto-research/` 下，按系统仓库及项目绝对路径区分。更换节点或目录后，先核对原路径和私有状态再恢复。日志、回执和交接摘要可能包含未发表结果，不要提交到系统仓库。
+
+## 安装到新节点
+
+使用[首页安装步骤](README.md#快速开始)。已有源码包时进入解压后的仓库根目录运行 `bash install.sh` 即可。离线包仍需本机提供两个 CLI，调用模型时需要可用的认证和网络。
+
+- 安装器会重写 `~/.agents/plugins.json`，更新 `~/.local/bin/agy-research` 和 `~/.codex/astra-{ro,code}.config.toml` 的链接。有其他插件或自定义配置时先备份，安装后合并需要保留的条目。三个窗口配置只在同名文件不存在时创建。
+- 本机需将 `~/.local/bin` 加入 `PATH`。安装器会渲染本机绝对路径。检测到 `agy` 时安装插件，两端 CLI 均可用时运行自检。用 `agy plugin list` 确认 `auto-research` 已启用。
+- 集群配置可参考[节点与存储说明](plugins/auto-research/skills/auto-research/references/cluster_gpu_storage.md)。新建项目时可在初始化命令后追加 `--data-disk /mnt/data1/$USER`，将 `data/`、`runs/` 和 `checkpoints/` 链接到已核实的本地盘。
+- 如需本机代理，准备好 Mihomo 和用户级 systemd 后运行 `python3 proxy/setup_local_mihomo.py setup --prompt-url`，或使用 `setup --import-yaml "$FILE"` 导入本地配置。用 `python3 proxy/setup_local_mihomo.py status` 巡检。不要将订阅链接写进命令行或仓库。
+
+## 更新插件
+
+在系统仓库根目录先检查本地改动。以下命令用于已有 Git 安装。
+
 ```bash
-bash ./install.sh
-```
-`./install.sh` 会自动完成以下本地配置并跑通 端到端回归自检：
-1. 将当前节点的真实绝对路径渲染进 `plugins/auto-research/mcp_config.json` 与 `plugins/auto-research/hooks.json`；
-2. 创建软链接 `~/.local/bin/agy-research`、`~/.codex/astra-ro.config.toml`、`~/.codex/astra-code.config.toml`（若包内含离线 `vendor/mihomo` 二进制且本机尚未安装，还会自动安装至 `~/.local/bin/mihomo`）；
-3. 注册 `~/.agents/plugins.json` 并执行 `agy plugin validate --strict`、`agy plugin install`、`agy plugin enable auto-research`；
-4. 运行 python3 scripts/self_check.py 校验六项 MCP 工具、调度、证据门槛和迁移恢复。
-
-> **注意**：请检查 `~/.local/bin` 是否已在用户的 `~/.bashrc`（或 `~/.zshrc`）的 `PATH` 中；若不在，请追加 `export PATH="$HOME/.local/bin:$PATH"`。新安装的插件与 MCP Server 在**下一次新启动的 `agy` / `agy-research` 会话**中自动挂载生效。
-
----
-
-## 2. 按需可选配置
-
-### A. 本机 24/7 独立代理（脱离笔记本 SSH `-R` 反向隧道）
-若该节点访问 Google / OpenAI 需要代理，且已有 Clash 订阅链接或导出的 YAML 文件（使用 `full_with_mihomo` 包时 `mihomo` 二进制已自动就绪）：
-```bash
-# 方式 1：用户在终端交互隐藏输入订阅链接（不回显、配置自动 0600 权限，默认锁定日本 1x 低倍率节点）
-python3 ~/auto_research/proxy/setup_local_mihomo.py setup --prompt-url
-
-# 方式 2：直接导入已下载的 Clash YAML 配置文件
-python3 ~/auto_research/proxy/setup_local_mihomo.py setup --import-yaml /path/to/config.yaml
-
-# 检查连通性（Google Antigravity / CloudCode PA / OpenAI API / GitHub / HuggingFace）
-python3 ~/auto_research/proxy/setup_local_mihomo.py status
+git status --short
+git pull --ff-only
+bash scripts/sync_plugin.sh
+agy plugin list
 ```
 
-### B. 单机 / 多节点 GPU 与数据盘配置
-- **单机模式（零配置开箱即用）**：不创建 `config/cluster.local.json` 时，`python3 scripts/cluster_ctl.py status` 会自动探测本机所有物理 GPU 及挂载磁盘（`/mnt/data*`），并支持 `launch-bg` / `check-job` 后台训练。
-- **多节点集群模式**：
-  ```bash
-  cp config/cluster.example.json config/cluster.local.json
-  # 按当前集群真实节点 IP、SSH 用户名、本地数据盘与只读保护目录编辑 config/cluster.local.json
-  python3 scripts/cluster_ctl.py status
-  ```
+[插件同步脚本](scripts/sync_plugin.sh) 会重新渲染、校验、安装并启用插件。不要手改生成的 `hooks.json` 或 `mcp_config.json`。在原会话的 `/mcp` 菜单中选中空闲的 `auto-research_astra` 并执行 `Restart`，再用 `astra_cycle` 返回的 `release` 核实服务版本。重载 MCP 只验证服务端。已打开会话中的规则和技能可能仍有缓存。
 
----
+维护者可执行 `python3 -m unittest discover -s tests -v` 和 `python3 scripts/self_check.py`。前者使用离线测试，后者还检查本机 CLI、插件与项目生命周期。
 
-## 3. 启动长程自治科研任务标准流程
+## 导入旧项目
 
-1. 在终端使用 `tmux` 持久守护启动新会话（自动加载已安装的 `auto-research` 插件与 `auto-research-codex` MCP）：
-   ```bash
-   ~/.local/bin/agy-research -t ar_<topic>
-   ```
-2. 若用户提供了调研或实验计划 Markdown 文档：
-   - 调用 `bash scripts/init_experiment.sh projects/<topic> "<研究目标>" [大数据盘目录]` 初始化独立 Git 实验仓库与共享记忆总线（`RESEARCH_PLAN.md`、`RESEARCH_GOAL.json`、`EXPERIMENTS.tsv`、`BLOCKERS.md`）；
-   - 使用 `astra_consult`（GPT-6.3-Astra `ultra`，`read-only`）联合审查实验设计与潜在数据泄漏风险；
-   - 核心复杂算法模块使用 `astra_code`（`use_worktree: true`）在隔离 Git worktree 中实现并合入主分支，长时训练前使用 `astra_review` 独立审计；
-   - 每轮实验真实完成后使用 `python3 scripts/log_experiment.py` 记入 `EXPERIMENTS.tsv`。
+当前调度统一使用 `enforce`。旧的 `research.local.json` 不再改变调度策略。只有旧控制文件或 10 列台账需要导入。先确认没有进程正在写台账、目标和假设树。
+
+```bash
+P="$PWD/projects/demo"
+python3 scripts/migrate_v3.py --project-dir "$P"
+```
+
+如有在途计划，预览时就加入 `--phase`、`--approved-queue`，并用一个或多个 `--evidence docs/报告.md` 指定允许读取的结论文件。检查项目、行数、修复行、归档项和摘要。返回 `current` 时无需再次迁移。
+
+确认预览后，把输出的 `token` 存入 `TOKEN`，使用完全相同的参数再加 `--apply "$TOKEN"`。输入变化会使旧令牌失效。迁移器先备份并在副本试恢复，再更新台账、假设树和目标。保留输出里的 `backup` 路径，核对唯一实验数、原会话 ID、完成状态和[调度动作](docs/experiments.md#读懂下一步)。迁移后若已有新记录，须逐项对账，不能用旧快照直接覆盖。
