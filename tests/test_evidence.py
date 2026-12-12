@@ -1,0 +1,120 @@
+import json, os, sys, tempfile, unittest, subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import research_evidence as e
+from research_state import save
+from ar_config import get_runtime_profile
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=get_runtime_profile().ensure_isolated_tmp())
+        self.addCleanup(tmp.cleanup)
+        workspace = Path(tmp.name) / "workspace"
+        self.p = p = workspace / "project"
+        p.mkdir(parents=True)
+        cfg = workspace / "cluster.json"
+        cfg.write_text(json.dumps({"isolation": {"enabled": True, "workspace_root": str(workspace)}}))
+        for mocked in (patch.dict(os.environ, AUTO_RESEARCH_CLUSTER_CONFIG=str(cfg),
+                                  AR_STATE_HOME=str(workspace / "state")),
+                       patch.object(e, "HUB_ROOT", workspace)):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        (p / "docs").mkdir()
+        (p / "runs").mkdir()
+        (p / "docs/report.md").write_text("win=12\napi_key=unsafe\n")
+        (p / "docs/leak.md").symlink_to(p / "docs/report.md")
+        save(p / "runs/stats.json", dict(score=12, holdout=dict(score=10), ref="text"))
+        self.g = dict(
+            evidence_files=[
+                "docs/report.md",
+                "docs/leak.md",
+                "runs/stats.json",
+                "../hidden.md",
+            ]
+        )
+
+    def test_recall_and_boundaries(self):
+        rows = [
+            dict(
+                exp_id="x" + str(i),
+                parent_id="x0" if i == 20 else "-",
+                config_summary="",
+                primary_metric="m",
+            )
+            for i in range(21)
+        ]
+        self.assertEqual(e.recall(rows)[0]["exp_id"], "x0")
+        pack = e.build(self.p, self.g, rows)
+        self.assertEqual(
+            e.lookup(pack, "find_experiments", dict(query="x0"))["hits"][-1], rows[0]
+        )
+        self.assertEqual(len(pack["sources"]), 2)
+        self.assertEqual(pack["sources"]["s2"]["lines"], ["score=12"])
+        self.assertNotIn("unsafe", str(pack))
+        with self.assertRaises(KeyError):
+            e.lookup(pack, "read_source", dict(source="../file"))
+
+    def test_stale(self):
+        with patch.object(e, "state_dir", return_value=self.p):
+            save(
+                self.p / "attempts/x.json",
+                dict(experiment=dict(exp_id="x"), files={"runs/stats.json": "bad"}),
+            )
+            pack = e.build(self.p, {}, [dict(exp_id="x")])
+            self.assertEqual(pack["unavailable"], ["x"])
+            self.assertFalse(pack["sources"])
+
+    def test_stdio_and_trace(self):
+        save(self.p / "evidence.json", e.build(self.p, self.g, []))
+        q = dict(
+            id=1,
+            method="tools/call",
+            params=dict(name="read_source", arguments=dict(source="s1")),
+        )
+        res = subprocess.check_output(
+            [sys.executable, e.__file__, str(self.p)],
+            text=True,
+            input=json.dumps(q) + "\n",
+        )
+        self.assertIn("win=12", res)
+        self.assertNotIn("win=12", (self.p / "reads.jsonl").read_text())
+
+    def test_explicit_active_reports_only(self):
+        p = self.p
+        md = "reports/active/R1/SUMMARY.md"
+        data = "reports/active/R1/summary.json"
+        ignored = "reports/active/R1/other.md"
+        archived = "reports/archive/R1/summary.json"
+        save(p / data, {"accuracy": 0.6, "held_out": {"score": 1}})
+        save(p / archived, {"stale": 1})
+        (p / md).write_text("measured=4\npassword=unsafe\nblind score=42\n")
+        (p / ignored).write_text("unregistered")
+        with self.assertRaises(ValueError):
+            e.allowed(p, ignored)
+        pack = e.build(p, {"evidence_files": [md, data, archived]}, [])
+        self.assertEqual([s["file"] for s in pack["sources"].values()], [md, data])
+        self.assertIn("measured=4", str(pack))
+        self.assertEqual(pack["sources"]["s2"]["lines"], ["accuracy=0.6"])
+        self.assertNotIn("unsafe", str(pack))
+        self.assertNotIn("score=42", str(pack))
+
+    def test_runs_mount_and_metadata_boundaries(self):
+        p = self.p
+        mount = p.parent / "scratch"
+        (p / "runs").rename(mount)
+        (p / "runs").symlink_to(mount, target_is_directory=True)
+        self.assertEqual(e.allowed(p, "runs/stats.json"), mount / "stats.json")
+        for root in (p.parent.parent, p.parent / "vault", p.parent / ".ssh"):
+            (p / "runs").unlink()
+            (p / "runs").symlink_to(root, target_is_directory=True)
+            save(root / "stats.json", {"value": 10})
+            with self.assertRaises(ValueError):
+                e.allowed(p, "runs/stats.json")
+        (p / "reads.jsonl").symlink_to(p.parent.parent / "other")
+        save(p / "evidence.json", {})
+        with self.assertRaises(ValueError):
+            e.serve(p)
+        self.assertFalse((p.parent.parent / "other").exists())

@@ -371,7 +371,8 @@ def start_codex_job(
     audit_extra: dict[str, Any] | None = None,
 ) -> Path:
     env = prof.build_isolated_env()
-    for name in ("GOOGLE_API_KEY","GEMINI_API_KEY","GOOGLE_GEMINI_BASE_URL","GEMINI_BASE_URL"):
+    for name in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTIGRAVITY_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+                 "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL", "GEMINI_BASE_URL"):
         env.pop(name, None)
     if (audit_extra or {}).get("research_role"):
         env["CUDA_VISIBLE_DEVICES"] = ""

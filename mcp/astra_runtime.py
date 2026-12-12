@@ -382,6 +382,14 @@ def worker(folder):
             state="FAILED", returncode=-1, failure_kind="supervisor", last_message=scrub(str(exc))[:1000]
         )
     finally:
+        if state.get("evidence_snapshot"):
+            path = Path(cfg["tmpdir"]) / "reads.jsonl"
+            state["reads"] = []
+            try:
+                if path.is_file():
+                    state["reads"] = [json.loads(x) for x in path.read_text().splitlines()][:36]
+            except (ValueError, OSError):
+                state["reads_error"] = True
         state.update(finished=now(), heartbeat=now())
         save(folder / "state.json", state)
         if state.get("research_role")=="analysis" and state["state"]=="SUCCEEDED":
