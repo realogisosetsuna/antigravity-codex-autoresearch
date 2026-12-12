@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub (`v2.3` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v2.4` — ScientistTwo-Enhanced)
 
 > **分支说明**  `shared-hpc` 维护多人共用账号下的隔离版。[main](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/tree/main) 维护通用版。[对比两个分支](https://github.com/realogisosetsuna/antigravity-codex-autoresearch/compare/main...shared-hpc) 可查看隔离版改动。
 >
@@ -30,7 +30,7 @@ codex -p astra-872k
 
 | context_profile | 新任务行为 |
 |---|---|
-| 省略 | 读取项目策略，默认 shadow，仅建议并继承 CLI 设置 |
+| 省略 | 读取项目策略，默认 auto，按预算实际选窗 |
 | inherit | 继承 CLI 设置 |
 | standard | 指定当前模型的默认窗口 |
 | extended | 指定当前模型允许的最大窗口 |
@@ -52,7 +52,7 @@ codex -p astra-872k
 
 - 从 `models_cache.json` 读取模型上限和有效比例。缺失时保留 CLI 原设置并给出原因。以 Astra 6.3 的 272000、872000 和 95% 为例，标准有效预算 258400 的 70% 为 180880。预估超过这一值且必须联合对照时，auto 选择 872000。可分块的任务建议拆分。若预估超过自动选择的容量，先返回拆分提示，不启动任务。推理档位与窗口独立选择。
 - 提示按 UTF-8 字节数除以三向上取整。新对话暂留 16384 给系统说明，工具和回答默认各留 16384 和 8192。估计值不代表实际输入。续接优先沿用当前项目同一线程的窗口及最近一次用量，换档时新开线程并交接目标、约束、对照、证据和待办。无记录的旧线程保持 CLI 原行为。
-- 可将 `config/context.example.json` 复制为 Git 忽略的 `config/context.local.json`，按项目真实根目录选择策略。优先级从高到低为本次参数、单项目策略、default、shadow。回退时将策略改为 shadow 或 inherit。模型缓存与项目策略均按调用读取。
+- 可将 `config/context.example.json` 复制为 Git 忽略的 `config/context.local.json`，按项目真实根目录选择策略。优先级从高到低为本次参数、单项目策略、default、auto。显式继承 CLI 时选 inherit。模型缓存与项目策略均按调用读取。
 - 私有任务状态的 `context` 保存估计、选择理由、请求值、客户端有效值及验证状态。`cli_usage` 可包含该线程的累计值。`turn_usage` 仅在能够计算时记录本轮增量。用量和压缩次数缺失时保持未知。窗口回执与预期不同会标记 mismatch，不自动重放。只查询指定线程的本地用量事件，仅读取尾部至多 4 MiB，不复制会话原文。
 
 预览策略与汇总本项目数据，无需调用模型或 GPU

@@ -1,0 +1,89 @@
+import os, sys, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import research_cycle as c
+from research_state import save, version, GOAL, LEDGER
+from log_experiment import HEADER_V2
+
+
+class CycleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.p = p = Path(tmp.name)
+        (p / LEDGER).write_text("\t".join(HEADER_V2) + "\n")
+        self.g = dict(
+            active=True,
+            conversation_id="owner",
+            objective="x",
+            codex_collaboration=True,
+        )
+        save(p / GOAL, self.g)
+        self.jobs = {}
+        for mock in [
+            patch.dict(os.environ, AR_STATE_HOME=str(p / ".state")),
+            patch.object(c, "launch", side_effect=self.launch),
+            patch.object(c, "job", side_effect=self.jobs.__getitem__),
+        ]:
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def launch(self, p, role, prompt, key, thread=None):
+        id = str(len(self.jobs))
+        self.jobs[id] = dict(
+            project=str(p),
+            goal_revision=version(self.g),
+            research_role=role,
+            batch_key=key,
+            job_id=id,
+            state="RUNNING",
+            last_message="ok",
+        )
+        return id
+
+    def test_coalesce_and_ack(self):
+        p = self.p
+        self.assertIn("pending", c.notify(p))
+        with (p / LEDGER).open("a") as f:
+            f.write("\n")
+        self.assertTrue(c.cycle(p, submit=True)["newer_evidence"])
+        self.assertEqual(len(self.jobs), 1)
+        self.jobs["0"]["state"] = "SUCCEEDED"
+        with self.assertRaises(ValueError):
+            c.cycle(p, ack="accept", job_id="0", reason="stale")
+        self.assertEqual(c.cycle(p, submit=True)["job_id"], "1")
+        self.jobs["1"]["state"] = "SUCCEEDED"
+        self.assertEqual(
+            c.cycle(p, ack="adapt", job_id="1", reason="new control")["status"],
+            "recorded",
+        )
+        self.assertEqual(c.notify(p), "")
+        self.assertEqual(len(self.jobs), 2)
+
+    def test_closed_and_provenance(self):
+        p = self.p
+        save(p / GOAL, dict(self.g, completed=True))
+        self.assertEqual(c.notify(p), "")
+        save(p / GOAL, self.g)
+        c.notify(p)
+        self.jobs["0"]["project"] = "wrong"
+        with self.assertRaises(ValueError):
+            c.cycle(p)
+
+    def test_thread_budget(self):
+        r = dict(thread_id="abc", state="SUCCEEDED")
+        with patch.object(
+            c.bridge.windows,
+            "previous",
+            return_value=dict(model=c.MODEL, history_tokens=2),
+        ), patch.object(
+            c.bridge.windows,
+            "decide",
+            return_value=dict(expected_effective=100, estimated_tokens=60),
+        ) as plan:
+            self.assertEqual(c.reusable(self.p, r, dict(turn=3), "x"), "abc")
+            self.assertIsNone(c.reusable(self.p, r, dict(turn=4), "x"))
+            plan.return_value["estimated_tokens"] = 70
+            self.assertIsNone(c.reusable(self.p, r, dict(turn=2), "x"))

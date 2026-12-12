@@ -11,6 +11,8 @@ Apply these rules inside the Auto Research hub and projects containing `RESEARCH
 
 ## 2. Single-writer collaboration
 
+- Read the analysis for each evidence batch with `scripts/research_cycle.py --project-dir PROJECT`. Record the exact job ID, decision and reason. Continue harvesting approved jobs only until the decision is recorded.
+
 - Gemini 4 Carbon owns the primary working tree, research direction, ledger and GPU scheduling.
 - The `astra` MCP server uses GPT-6.3-Astra with `ultra` effort by default for `astra_consult`, `astra_code`, `astra_resume` (including existing threads) and `astra_review`. Keep the isolated SQLite runtime and 3600s MCP request timeout. Leave `timeout_sec` unset for typical calls. Use `background=true` for parallel preparation.
 - Use `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, budget and stop condition. It always runs in the background for up to 7200s. Save each exact job ID, reconnect from the same project after MCP restarts and call `astra_wait(job_id="<exact ID>", wait_sec=600)`.

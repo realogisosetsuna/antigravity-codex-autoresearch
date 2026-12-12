@@ -82,6 +82,8 @@ def submit(meta, env, config):
     folder.mkdir(mode=0o700)
     owner, client = client_scope()
     project = project_root(meta["cwd"])
+    if meta.get("research_role"):
+        owner = str(project)
     meta.update(
         job_id=job_id,
         release=VERSION,
@@ -229,7 +231,7 @@ def supervise(folder, state, cfg):
                 stdin=prompt,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=state["cwd"],
+                cwd=cfg["tmpdir"] if state.get("research_role") else state["cwd"],
                 start_new_session=True,
                 text=True,
                 encoding="utf-8",
