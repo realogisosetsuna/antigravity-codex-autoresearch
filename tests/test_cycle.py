@@ -87,3 +87,13 @@ class CycleTests(unittest.TestCase):
             self.assertIsNone(c.reusable(self.p, r, dict(turn=4), "x"))
             plan.return_value["estimated_tokens"] = 70
             self.assertIsNone(c.reusable(self.p, r, dict(turn=2), "x"))
+
+    def test_event_owner_waits_for_worker(self):
+        def complete(_):
+            self.jobs["0"]["state"] = "SUCCEEDED"
+
+        with patch.object(c.time, "sleep", side_effect=complete) as slept:
+            c.handle_event(self.p)
+            slept.assert_called_once()
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(c.cycle(self.p)["status"], "ready")

@@ -1,4 +1,4 @@
-# Antigravity × Codex Auto Research Hub (`v3.2` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v3.2.1` — ScientistTwo-Enhanced)
 
 Carbon 维护主工作树、既定实验队列与资源调度。每批新结果交给 GPT-6.3-Astra Ultra 独立分析，Codex 同时承担候选设计、独立评审和受限实现。调度器统一核对实验预算、待收结果和停止条件。
 
