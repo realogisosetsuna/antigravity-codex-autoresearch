@@ -100,29 +100,9 @@ def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
             if not ok:
                 unmet.append(f"evaluation protocol lock failed verification ({issues[0]})")
 
-    if gates.get("require_ablation_attribution", False):
-        ab_rep = proj_dir / "runs" / "ablation_attribution_report.json"
-        if not ab_rep.is_file():
-            unmet.append("missing `runs/ablation_attribution_report.json` (run `workflows/ablation_attribution_critic.py`)")
-        else:
-            ab_data = json.loads(ab_rep.read_text(encoding="utf-8"))
-            if ab_data.get("verdict") != "clean":
-                unmet.append(f"ablation attribution verdict is `{ab_data.get('verdict')}` (must be `clean` after pruning redundant modules)")
-
-    if gates.get("require_peer_review", False):
-        pr_rep = proj_dir / "runs" / "peer_review_report.json"
-        min_score = float(gates.get("min_review_score") or 7.5)
-        if not pr_rep.is_file():
-            unmet.append("missing `runs/peer_review_report.json` (run `workflows/peer_review_rebuttal_loop.py`)")
-        else:
-            pr_data = json.loads(pr_rep.read_text(encoding="utf-8"))
-            avg_s = float(pr_data.get("avg_score") or 0.0)
-            m_dec = str(pr_data.get("meta_decision") or "")
-            if avg_s < min_score or m_dec != "Accept":
-                unmet.append(
-                    f"simulated peer-review has avg_score={avg_s:.2f} (need >={min_score}) and meta_decision=`{m_dec}` "
-                    "(run supplementary rebuttal experiments before finalizing)"
-                )
+    if gates.get("require_ablation_attribution") or gates.get("require_peer_review"):
+        from review_evidence import check
+        unmet.extend(check(proj_dir, cfg))
 
     if gates.get("require_integrity_audit", False):
         ia_rep = proj_dir / "runs" / "integrity_audit_report.json"

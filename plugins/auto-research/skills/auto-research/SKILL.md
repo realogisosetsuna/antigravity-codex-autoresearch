@@ -52,6 +52,6 @@ Use the returned token for reserve and verdict. Only one discriminating design i
 ## 3. Mandatory Attribution Ablation, Paper Orchestra & 4-Pillar CoE Gate
 
 Before finalizing any SOTA claim or manuscript:
-1. **Attribution & Occam's-Razor Pruning**: Run `workflows/ablation_attribution_critic.py` (`--tier ablation` single-factor Leave-One-Out runs). Strip `REDUNDANT_PRUNE` / `HARMFUL_PRUNE` patches, reject pure-confounder gains, and record negative ablations in `CANONICAL_STORYLINE.md`.
-2. **Simulated Cross-Family Peer Review & Rebuttal-by-Experiment**: Run `workflows/peer_review_rebuttal_loop.py` (`<= 2` rounds). Answer empirical critiques with real supplementary GPU runs (`--tier rebuttal`), never text-only excuses.
+1. Use ablation_attribution_critic.py with paired controls, report uncertainty and avoid automatic pruning.
+2. Use peer_review_rebuttal_loop.py with registered trial IDs. At most two rounds. Only decision-changing gaps can enter experiment design.
 3. **4-Pillar CoE Integrity Audit**: Run `python3 scripts/integrity_audit.py --project-dir <project_dir> --online` (`I1` score provenance, `I2` eval lock, `I3` zero-hallucination BibTeX/arXiv citations, `I4` line-by-line method–code alignment) before setting `"completed": true` in `RESEARCH_GOAL.json`.

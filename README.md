@@ -1,6 +1,6 @@
-# Antigravity × Codex Auto Research Hub (`v3.0` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v3.1` — ScientistTwo-Enhanced)
 
-一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v3.0）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
+一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v3.1）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
 
 ---
 
@@ -113,8 +113,7 @@ flowchart LR
    - 一键部署用户级 `systemd` 常驻 `mihomo`（Clash Meta）代理服务（默认 `127.0.0.1:27890`，自动同步订阅源专属 `nameserver-policy` 自定义 DNS，纯单区锁定低倍率**日本 `1x` 专线出口**，采用 `300ms` 迟滞容差 + `30min` 低频检测并关闭全节点后台轮询，同时注入内网 `NO_PROXY`），彻底摆脱笔记本 SSH `-R` 反向代理休眠断流与出口频繁跳变问题。
 5. **统一实验调度**
    - 两个探索工作流调用同一个 hypothesis_ctl.py。每次决策最多保留一个优先设计，先查待收结果与剩余预算。
-   - **强制归因消融与奥卡姆剃刀瘦身（`workflows/ablation_attribution_critic.py` + `CANONICAL_STORYLINE.md`）**：由 Astra `ultra` 对全量胜出方案执行单变量消融审判，砍除零增益冗余补丁，并将阴性消融与反直觉权衡沉淀为一等科学洞见。
-   - **跨家族实验型审稿-Rebuttal 与四维 CoE 完整性审计（`paper-orchestra` Skill + `workflows/peer_review_rebuttal_loop.py` + `scripts/integrity_audit.py`）**：双盲交叉审稿（Astra `ultra` + 独立 Carbon 评审员），以真实补充实验回应审稿质疑（上限 2 轮防过拟合），完结前强制校验 **I1 分数溯源复现、I2 `EVAL_PROTOCOL.lock.json` 评测锁、I3 联网 BibTeX/arXiv 零幻觉引用、I4 公式-代码逐行对齐**。
+   - 归因比较核对匹配因素与不确定性，独立评审从原始回执计算均分并检查关键问题。
    - **在跑 v1 项目零中断无损适配（`scripts/migrate_project_v2.py`）**：原生兼容 10 列 v1 `EXPERIMENTS.tsv` 与旧版 `RESEARCH_GOAL.json`，支持一键为收尾期课题生成 `HYPOTHESIS_TREE.json` 与 `CANONICAL_STORYLINE.md` 收敛骨架而不干扰正在运行的 `tmux` 会话。
 
 ---
@@ -251,3 +250,11 @@ python3 ~/auto_research/scripts/cluster_ctl.py status
 - reserve 接受 {"id":"候选ID"}。先核对数据、控制变量、最低实效、代价和放弃条件。保留候选不启动训练。
 - verdict 接受 id、reason、verdict。infra 单列，validation 等待，engineer 最多两次。negative、inconclusive、advance、confirmed 需要 results 实验 ID 列表，登记时提供 --parent-id、--seed 和 --evidence-file。confirmed 另需 comparison 的 data、metric、stage、control、matched、guardrails_pass 和 effect。当前版本至少两个不同种子，主控负责核实对照和实效。abandon 结束当前分支。close 传 reason 停止发现。
 - 目标版本内最多四轮，按主张和机制累计，改名无法重置全局上限。discovery_gpu_hours 可限制预计总成本。两次无信息检验后，独立质疑只允许收缩或一次区分性检验。调整研究目标时递增 goal_version，保留旧记录。
+
+## v3.1 评审、归因与盲评记录
+
+peer_review_rebuttal_loop.py 接收 project_dir、manuscript、experiments 实验 ID 数组和 round_idx。明确选择允许送审的稿件和原始结果。首次调用派出两个独立的 Astra 线程，分别检查方法和泛化。再次调用同一轮读取回执。稿件或证据改变后旧签核失效。第二轮要保留旧问题 ID、标明关闭证据。每个目标版本至多两轮。只将可能改变判断的证据缺口交给调度器评估。主控不能直接提交均分。
+
+ablation_attribution_critic.py 接收 project_dir 和 claims 列表。每项填写 claim、factor、minimum、direction（higher 或 lower）及 pairs（每项为对照和处理实验 ID）。登记实验时用 --seed 和 --evidence-file runs/controls/ID.json，文件包含 exp_id、primary_metric（例如 wer=0.23）、value、dataset、order、budget、seed、evaluator、decoding、metric 和 factors 字典。每对仅允许一个因素不同。按独立种子差值计算保守的双侧 t 区间，依赖独立性及近似正态假设。缺失或混杂时输出不确定，交互效应需分别检查其他因素开关两种状态。
+
+decision_replay.py 支持 freeze、answer、rate、report 加本地案例代号和输入 JSON。冻结前人工去掉隐含结论、可识别名称及封存材料。freeze 使用 objective、constraints、cutoff、observations（at、control、measurement）、reference、rubric，按序号截断。只把返回的盲包交给受评方。answer 输入 arm、choice、reason，可附消耗、墙钟和 GPU 小时。只把返回的匿名结果交给评分人。rate 用 id、rater 和 MEASURES 全部布尔项，report 传 id，至少两人评分后返回分歧。工具只做本地记录，无法判断自然语言是否暗含答案。

@@ -3,7 +3,7 @@ name: paper-orchestra
 description: >-
   End-to-end publication & monograph pipeline inspired by ScientistTwo: compiles verified Auto Research
   experiments into conference-grade LaTeX manuscripts or technical monographs with programmatic tables/figures,
-  honest negative-ablation reporting, cross-family simulated peer-review & rebuttal-by-experiment loops, and
+  honest negative-ablation reporting, independent evidence-bound peer review, and
   4-pillar CoE Integrity Audits (score reproducibility, eval-lock compliance, zero-hallucination BibTeX, and
   line-by-line method-code alignment). Activate when converging experiments into a paper, monograph, or rebuttal.
 ---
@@ -15,8 +15,8 @@ Activate this skill whenever transitioning an Auto Research project from explora
 ## 1. Phase A — Attribution Convergence Before Writing (`CANONICAL_STORYLINE.md`)
 
 Never draft prose directly from 100+ raw `EXPERIMENTS.tsv` rows. First converge the scientific truth:
-1. Run `run_workflow` on `${AUTO_RESEARCH_HOME:-$HOME/auto_research}/workflows/ablation_attribution_critic.py` (or perform equivalent `astra_consult` attribution audit) to generate `runs/ablation_attribution_report.json` and `CANONICAL_STORYLINE.md`.
-2. **Occam's-Razor Pruning Rule**: Any module adding negligible marginal gain (`<= 0.05%`) or hurting guardrail/OOD splits MUST be pruned from the canonical method rather than defended with hand-waving prose.
+1. Use workflows/ablation_attribution_critic.py with a claims list. Each claim identifies the factor, direction, minimum practical effect and matched pairs of registered control IDs.
+2. Report paired deltas and interval. If controls or seeds are missing, report uncertainty and narrow the claim. Never prune on a point estimate.
 3. **Honest Cautionary Findings Rule**: Report clean negative ablations and counter-intuitive trade-offs (e.g., where an intuitive geometric/RL heuristic underperforms a simpler baseline) as first-class empirical insights—never cherry-pick or hide them.
 
 ## 2. Phase B — Programmatic Artifact & Manuscript Compilation
@@ -36,15 +36,9 @@ Whether authoring a LaTeX paper (`paper/main.tex` + `paper/references.bib`) or a
      }
      ```
 
-## 3. Phase C — Cross-Family Peer-Review & Rebuttal-by-Experiment (`<= 2` Rounds)
+## 3. Independent review
 
-Run `${AUTO_RESEARCH_HOME:-$HOME/auto_research}/workflows/peer_review_rebuttal_loop.py` via `run_workflow`:
-1. **Dual-Reviewer Blind Critique** (max `2` rounds to prevent single-reviewer Goodhart overfitting):
-   - **Reviewer 1 (GPT-6.3-Astra `ultra`)**: Mathematical soundness, baseline fairness, attribution gaps, leakage risks.
-   - **Reviewer 2 (Independent Carbon Subagent + `search_web`)**: Literature positioning, OOD breadth, narrative clarity.
-2. **Rebuttal-by-Experiment (No Text-Only Excuses)**:
-   - When reviewers identify an empirical gap (score `< 7.5–8.0`), execute the generated `rebuttal_experiments` on GPU (`tier=rebuttal` in `log_experiment.py`), regenerate tables/figures programmatically, and revise the manuscript.
-   - If the Meta-Reviewer outputs `Refine_Core_Method`, return to algorithmic refinement rather than cosmetic editing.
+Run workflows/peer_review_rebuttal_loop.py with project_dir, manuscript, experiments and round_idx. Poll by rerunning that round after the jobs finish. Two fresh read-only Astra threads inspect methods and generalization. The host verifies receipts and scores. Preserve issue IDs and check changes only in round two. An unresolved critical issue vetoes acceptance. Only a decision-changing evidence gap warrants a candidate for scheduling. Never launch directly from peer feedback.
 
 ## 4. Phase D — 4-Pillar CoE Integrity Audit Gate (`integrity_audit.py`)
 
