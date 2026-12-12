@@ -400,7 +400,11 @@ def worker(folder):
             state["reads"] = []
             try:
                 if path.is_file():
-                    state["reads"] = [json.loads(x) for x in path.read_text().splitlines()][:112]
+                    for line in path.read_text().splitlines():
+                        try:
+                            state["reads"].append(json.loads(line))
+                        except ValueError:
+                            state["reads_error"] = True
             except (ValueError, OSError):
                 state["reads_error"] = True
         state.update(finished=now(), heartbeat=now())

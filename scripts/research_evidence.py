@@ -12,20 +12,37 @@ from ar_config import HUB_ROOT, control_path, project_path
 from log_experiment import parse_ledger
 from research_state import LEDGER, read, state_dir
 
+BLIND = r"blind|held.?out|holdout|vault|sealed|盲测|封存"
 DENY = re.compile(
-    r"blind|held.?out|holdout|vault|sealed|private|secret|password|token\b|credential|api.?key|auth\.|oauth|authorization|bearer|agents?\.md|\.env",
+    BLIND + r"|private|secret|password|token\b|credential|api.?key|auth\.|oauth|authorization|bearer|agents?\.md|\.env",
     re.I,
 )
 FIELDS = "exp_id parent_id tier git_sha hypothesis config_summary primary_metric guardrail_metrics".split()
 REDACT = re.compile(
-    r"(?i)https?://\S+|(?:/mnt/|/home/|/root/|/xyfs\d+/)\S+|AIza[\w-]{25,}|sk-[\w-]{12,}|(?:api[_-]?key|secret|password|access[_-]?token|bearer|authorization|credential|private key).*"
+    r"(?i)https?://\S+|(?:/mnt/|/home/|/root/|/[a-z]+[0-9]{2,}/)\S+|AIza[\w-]{25,}|sk-[\w-]{12,}|(?:gh[pousr]_|github_pat_|hf_)[\w-]{16,}|(?:api[_-]?key|secret|password|access[_-]?token|token\W{0,3}[:=]|bearer|authorization|credential|private[_ -]?key|密钥|密码).*"
 )
 
 
 def clean(s):
-    if re.search(r"blind|held.?out|holdout|vault|sealed", str(s), re.I):
+    if re.search(BLIND, str(s), re.I):
         return "[omitted]"
     return REDACT.sub("[omitted]", str(s))
+
+
+def text_lines(text, markdown):
+    """Withhold blind sections and table rows even when the label is only in the header."""
+    section = 0
+    table = private_key = False
+    for line in text.splitlines():
+        if re.search(r"-----BEGIN .*PRIVATE KEY-----", line):
+            private_key = True
+        heading = re.match(r"^\s*(#{1,6})\s+", line) if markdown else None
+        if heading and (not section or len(heading[1]) <= section):
+            section = len(heading[1]) if re.search(BLIND, line, re.I) else 0
+        table = markdown and "|" in line and (table or re.search(BLIND, line, re.I))
+        yield "[omitted]" if section or table or private_key else clean(line)[:1200]
+        if re.search(r"-----END .*PRIVATE KEY-----", line):
+            private_key = False
 
 
 def checked(path, *, write=False):
@@ -245,7 +262,7 @@ def build(p, g, rows):
             elif name.endswith(".json"):
                 lines = list(metrics(json.loads(raw)))
             else:
-                lines = [clean(x)[:1200] for x in raw.decode().splitlines()]
+                lines = list(text_lines(raw.decode(), name.endswith(".md")))
             total += sum(len(x) for x in lines)
             if not lines or total > 12000000:
                 raise ValueError
@@ -293,6 +310,11 @@ TOOLS = {
         ["query"],
         ["offset"],
     ),
+    "compare_metrics": (
+        "Read numeric JSON metrics across source IDs in one call. Query uses space-separated required substrings, e.g. a split and metric. Optional sources is a comma-separated ID list. Results include original paths and line numbers.",
+        ["query"],
+        ["sources", "offset"],
+    ),
     "read_source": (
         "Read a source by ID from list_sources. Offset is zero-based line number.",
         ["source"],
@@ -326,6 +348,21 @@ def lookup(pack, name, args):
             for k, s in pack["sources"].items()
             for i, line in enumerate(s["lines"])
             if query in line.lower()
+        ]
+    elif name == "compare_metrics":
+        subset = (
+            {k.strip() for k in args["sources"].split(",")}
+            if args.get("sources")
+            else set(pack["sources"])
+        )
+        if not query.strip() or not subset <= set(pack["sources"]):
+            raise ValueError
+        hits = [
+            (k, s["exp_id"], i, line)
+            for k, s in pack["sources"].items()
+            if k in subset and s["file"].endswith(".json") and "samples" not in s
+            for i, line in enumerate(s["lines"], 1)
+            if all(q in line.lower() for q in query.split())
         ]
     elif name == "read_source":
         s = pack["sources"][args["source"]]
@@ -369,6 +406,7 @@ def serve(folder):
             )
         )
     used = calls = 0
+    warned = False
     for line in sys.stdin:
         msg = json.loads(line)
         if "id" not in msg:
@@ -390,13 +428,19 @@ def serve(folder):
             calls += 1
             try:
                 _, req, opt = TOOLS[name]
-                if calls > pack.get("call_limit", 36) or used >= pack.get(
+                over = calls > pack.get("call_limit", 36) or used >= pack.get(
                     "read_bytes", 144000
-                ):
-                    raise ValueError
+                )
+                if over and not pack.get("soft_budget"):
+                    raise OverflowError
                 if not set(req) <= set(args) <= set(req + opt):
                     raise ValueError
                 value = lookup(pack, name, args)
+                if over and not warned:
+                    value["notice"] = (
+                        "Estimated read budget reached. Continue as needed. Prefer targeted queries or compare_metrics."
+                    )
+                    warned = True
                 text = json.dumps(value, ensure_ascii=False)
                 used += len(text.encode())
                 fd = os.open(trace, os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -429,9 +473,12 @@ def serve(folder):
                         file=out,
                     )
                 error = False
+            except OverflowError:
+                error = True
+                text = "Scoped read budget exhausted."
             except (KeyError, AttributeError, IndexError, ValueError, TypeError):
                 error = True
-                text = "Invalid request, unavailable source or read budget exhausted."
+                text = "Invalid arguments, unavailable source or mismatched comparison. Check list_sources, split, metric and seeds."
             reply["result"] = dict(
                 isError=error, content=[dict(type="text", text=text)]
             )

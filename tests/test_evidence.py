@@ -121,6 +121,26 @@ class Evidence(unittest.TestCase):
             run("A,B")
         self.assertFalse(paired.index(dict(dev=[dict(id="x"), dict(id="x")]), e.DENY))
 
+    def test_soft_budget_and_comparison(self):
+        pack = e.build(self.p, self.g, [])
+        pack.update(call_limit=1, read_bytes=1, soft_budget=True)
+        save(self.p / "evidence.json", pack)
+        q = dict(
+            id=1,
+            method="tools/call",
+            params=dict(
+                name="compare_metrics", arguments=dict(query="score", sources="s2")
+            ),
+        )
+        raw = subprocess.check_output(
+            [sys.executable, e.__file__, str(self.p)],
+            text=True,
+            input=(json.dumps(q) + "\n") * 160,
+        )
+        self.assertEqual(raw.count("score=12"), 160)
+        self.assertEqual(raw.count("Estimated read budget reached"), 1)
+        self.assertEqual(len((self.p / "reads.jsonl").read_text().splitlines()), 160)
+
     def test_explicit_active_reports_only(self):
         p = self.p
         md = "reports/active/R1/SUMMARY.md"
@@ -205,3 +225,19 @@ class Evidence(unittest.TestCase):
             pin = dict(exp_id="known", file=name, sha256=digest)
             save(p.parent / "config/evidence.local.json", {str(p): [pin]})
             self.assertFalse(e.build(p, {}, [dict(exp_id="known")])["sources"], name)
+
+    def test_public_markdown_hides_sensitive_blocks(self):
+        name = "reports/active/R3/SUMMARY.md"
+        path = self.p / name
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "## 盲测\nscore=77\n### details\nscore=88\n## Public\nscore=55\n"
+            "|split|sealed|\n|---|---|\n|dev|hidden|\nTOKEN=unsafe\n"
+            "-----BEGIN " "PRIVATE KEY-----\nplaceholder\n-----END " "PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        pack = e.build(self.p, dict(evidence_files=[name]), [])
+        lines = pack["sources"]["s1"]["lines"]
+        self.assertIn("score=55", lines)
+        for hidden in ("score=77", "score=88", "hidden", "unsafe", "placeholder"):
+            self.assertNotIn(hidden, str(lines))
