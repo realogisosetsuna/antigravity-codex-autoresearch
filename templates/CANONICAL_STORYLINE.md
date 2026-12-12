@@ -1,26 +1,23 @@
-# Canonical Scientific Storyline & Attribution Ledger (`{{PROJECT_NAME}}`)
+# {{PROJECT_NAME}} — claims and evidence
 
-> **Purpose (ScientistTwo Attribution Principle)**: Collapse raw exploratory trials (`EXPERIMENTS.tsv`) into a single verifiable, minimal, and falsifiable scientific narrative. Every claimed component MUST prove positive marginal contribution in single-factor Leave-One-Out ablations; dead/redundant patches MUST be pruned; counter-intuitive negative ablations MUST be reported faithfully as scientific insights.
+## Scope
 
----
+State the strongest supported claim, the relevant population and the simplest competing explanation. Link each method claim to its implementation and evaluation protocol.
 
-## 1. Fundamental Baseline Bottlenecks (Verified Limitations)
-- **L01**: *(Describe exact mathematical, structural, or dynamical failure mode of prior SOTA, with empirical probe evidence)*
+## Matched results
 
-## 2. Minimal Canonical Method (`h_best` after Occam's-Razor Pruning)
-- **Core Formulation**: *(Exact equations -> mapped to `src/<file>.py:<lines>`)*
-- **Pruned Complexity (Removed after Ablation)**: *(List modules/heuristics that added `< 0.05%` or hurt guardrails and were removed)*
+| Claim | Experiment and control IDs | Revision, data, budget and seeds | Primary and guardrail results | Evidence file |
+| --- | --- | --- | --- | --- |
+| | | | | |
 
-## 3. Main Multi-Benchmark Results (Full-Set, Matched Budget)
-| Arm / Baseline | Git SHA | Primary Benchmarks (ID) | External / OOD / Guardrail Benchmarks | Provenance (`exp_id` / JSON) |
-| :--- | :--- | :--- | :--- | :--- |
-| Reproduced Baseline | `-` | `-` | `-` | `-` |
-| **Ours (Canonical)** | `-` | `-` | `-` | `-` |
+## Attribution
 
-## 4. Component-Level Attribution (Single-Factor Leave-One-Out Ablations)
-| Ablation Variant | Factor Varied | Delta Primary | Delta OOD / Guardrail | Attribution Verdict (`ESSENTIAL` / `SYNERGISTIC` / `PRUNED`) |
-| :--- | :--- | :--- | :--- | :--- |
-| Full Canonical | — | `0.00` | `0.00` | Reference |
+| Changed factor | Paired IDs | Minimum useful effect | Paired effect and interval | Supported scope or uncertainty |
+| --- | --- | --- | --- | --- |
+| | | | | |
 
-## 5. Honest Cautionary & Negative Findings (First-Class Paper Insights)
-- *(Report falsified hypotheses, trade-offs, or anti-correlations discovered during exploration/ablation — never cherry-pick them away)*
+Record missing controls, interactions and budget mismatches. Separate observed improvements from evidence of a causal mechanism.
+
+## Limits and final decision
+
+Describe negative results, trade-offs, unresolved review issues and why further work would or would not change the conclusion.

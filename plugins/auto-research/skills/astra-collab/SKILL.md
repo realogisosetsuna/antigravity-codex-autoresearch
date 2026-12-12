@@ -1,41 +1,29 @@
 ---
 name: astra-collab
 description: >-
-  Pair Gemini 4 Carbon (Antigravity) with GPT-6.3-Astra (ultra by default) via the astra MCP server.
-  Use astra_consult, astra_code, astra_resume, astra_review and astra_wait to implement complex
-  experiments, audit GPU runs, verify hypotheses, resolve blockers and track background work.
+  Use Astra for routine evidence analysis, experimental design, bounded implementation,
+  code review and recovery of asynchronous Codex jobs in Auto Research.
 ---
 
-# Carbon × Astra Ultra collaboration
+# Work with Astra
 
-The four task tools on the `astra` MCP server (`auto-research_astra`) default to GPT-6.3-Astra with `reasoning_effort="ultra"`. This also applies to `astra_resume` on existing threads. The local bridge uses isolated SQLite, a multithreaded streaming runner and a 3600s MCP request timeout.
+Use the [MCP tools](../../README.md) from the project owner session. Pass the absolute project root as `cwd` for individual model tasks. GPT-6.3-Astra defaults to `ultra` on new calls and resumptions. Keep Carbon in charge of the ledger, integration and scheduling.
 
-## 1. When to call Astra
+## Analyze an evidence batch
 
-Carbon handles routine edits, data inspection, cluster scheduling and the primary research ledger.
+1. Call `astra_cycle` after each batch. If the status is `new` and analysis is authorized, request `submit=true`. For `pending`, keep the job ID and continue collecting approved results.
+2. When `ready`, compare the advice with the ledger, matching controls and counterexamples outside the recent 12 rows. Use `astra_consult` for a targeted read-only check if needed. Do not send sealed evidence or secrets.
+3. Call `astra_cycle` with the exact `job_id`, `ack` and `reason`. Choose `accept`, `adapt` or `reject` and explain what changes the next decision. Use `defer` for an unresolved issue and revisit it before advancing.
+4. If blocked, capture the symptom, evidence, job ID and next falsifiable test in `BLOCKERS.md`. After two stalled iterations or an unexpected regression, consult Astra with exact observations and counterexamples. Confirm the state before considering a retry.
 
-- Use `astra_consult` to review hypotheses, mathematical derivations, attribution and results. After two stalled iterations or an unexpected regression, summarize the evidence in `BLOCKERS.md`, including exact files, line ranges and metrics. Continue the discussion with `astra_resume`.
-- Use `astra_code` for new core modules such as model architectures, samplers and distributed evaluation.
-- Run `astra_review` before multi-GPU, multi-hour or cross-node training. Check leakage, metrics, shape errors, paths, GPU mapping and `/dev/shm` safety. Resolve all `[BLOCKER]` and `[MAJOR]` findings before launch.
-- Keep `ultra` for research decisions, audits and complex implementation. Use `high` for small local checks. Choose `persistent` only for bounded multi-step work with a verifiable exit condition. For example, reproduce a failing CPU test, fix it in the isolated worktree and rerun the specified regression suite. Give an attempt limit, runtime budget and blocker reporting instructions. Keep GPU scheduling and research direction with Carbon.
+## Scope a task
 
-### Context planning for new calls
+- Use `ultra` for research decisions. Use `persistent` for a bounded multi-step job with explicit tests, runtime and stop conditions. It returns a job ID immediately and permits up to 7,200 seconds. For ordinary calls, the process budget defaults to 2,400 seconds and caps at 3,600. A single wait lasts at most 3,540 seconds. Set `background=true` for ordinary asynchronous work.
+- Supply `context_budget.evidence` estimates for additional papers, code, results or other materials. Mark `requires_joint_context` inside the budget only when evidence must coexist. Omit `context_profile` to honor project policy. The default policy is `auto`. Use `inherit` to retain CLI settings. Verify actual capacity with `observed_effective` and `verification`. Split large evidence sets when possible. Keep the original thread window on resume.
+- Collect a job with `astra_wait(job_id="exact ID", wait_sec=600)`, including after an MCP restart. Reconnect from the original owner project and use the exact job ID. Verify the final status and check for partial effects before resubmission. Resume only a compatible manual thread with `astra_resume`. For a different goal, window or independent reviewer, start fresh with a concise evidence handoff.
 
-- Treat reasoning effort, time budget and context window as separate decisions. A difficult proof with short inputs can use Ultra with a standard window.
-- For substantial evidence, supply `context_budget` with approximate additional token counts in `evidence` (papers, code, results, other), `tool_tokens` and `reply_tokens`. Count only evidence that needs to coexist. Avoid raw logs, held-out material and credentials. First identify exact tables, code ranges, counterexamples and decision criteria.
-- Omit `context_profile` to respect project policy. The default is auto. It sets the model window on launch. Set `requires_joint_context` inside the budget only when a comparison cannot be chunked. Explicit choices are `standard`, `extended` and `inherit`. Use `context_profile="extended"` for a requested full-window audit.
-- Read the job receipt and check reported effective capacity. If the budget is too large, split the work and report uncovered evidence. Resume keeps the existing thread window. For a different size start a fresh thread with goals, constraints, citations, outstanding tests and budget. Do not repeat training, edits or blind evaluations to resize context.
+On `login01`, the read-only sandbox for `astra_resume` may fail to spawn `/bin/sh`. Inline approved code snippets and raw JSON metrics and request analysis without shell commands.
 
-## 2. Waiting for results
+## Integrate changes
 
-- Ordinary calls wait by default. Leave `timeout_sec` unset for the 2400s process budget (3600s cap, minimums of 1800s for `ultra` and 900s for `high`). Use `background=true` or a shorter `wait_sec` for parallel preparation. A single wait returns by 3540s, within the 3600s request limit. Progress notifications use a 15s heartbeat.
-- `reasoning_effort="persistent"` immediately returns a `job_id` even with `background=false`. Its default budget is 7200s. Use `timeout_sec` to shorten it (30–7200s). An independent supervisor continues across MCP restarts.
-- Save each exact `job_id` with the project and call `astra_wait(job_id="<job_id>", wait_sec=600)` to inspect progress or retrieve the result. A timeout or cancellation may leave incomplete output. After a disconnect, use the exact ID in the original project. Check for side effects before retrying a lost job. Never use `latest` to identify a particular concurrent call.
-
-## 3. Sandbox and integration
-
-- `astra_consult(prompt, cwd, output_schema=...)` runs read-only. Provide precise evidence and save the returned `thread_id`.
-- `astra_resume(thread_id, prompt, cwd, writable=False)` continues that thread. On `login01`, inline key code and raw JSON metrics in read-only prompts and request analysis without shell commands because the sandbox may be unable to spawn `/bin/sh`.
-- `astra_code(prompt, cwd, use_worktree=True, enable_network=True, add_dirs=[...])` works in a separate Git worktree with `workspace-write`. Keep writable directories inside the isolated workspace. Inspect the actual worktree diff and any committed changes, smoke-test locally or via `cluster_ctl.py`, then merge or cherry-pick the verified changes and log the trial.
-- `astra_review(cwd, base_branch=..., commit_sha=..., focus_prompt=...)` provides independent read-only review. Select a commit or a base branch when applicable.
-- `astra_wait(job_id="<job_id>", wait_sec=600, cancel=False)` polls the specified job. Use its final status and complete output when making decisions.
+Use `astra_code` with `use_worktree=true` on a repository with an initial commit. Network access defaults to enabled. Keep all writable directories inside the isolated workspace. Scope access to what the task needs. Inspect the reported branch, uncommitted changes and tests before merging. Use `astra_review` for leakage, metrics, tensor shapes, node paths and device binding. Check offline execution and per-job scratch. Resolve blocker and major findings before launching compute.

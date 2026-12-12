@@ -1,29 +1,28 @@
-# Research Plan: {{PROJECT_NAME}}
+# {{PROJECT_NAME}}
 
-- **Created**: {{CREATED_AT}}
-- **Objective**: {{OBJECTIVE}}
-- **Primary Orchestrator**: Gemini 4 Carbon (`agy`)
-- **Partner Specialist / Auditor**: GPT-6.3-Astra (`astra` MCP)
+Created {{CREATED_AT}}
 
-## 1. Problem Statement & Success Criteria
-- **Primary Metric**: `TODO (e.g., val_wer <= X% / macro_f1 >= Y)`
-- **Guardrail Metrics**: `TODO (e.g., latency, RTF, memory, zero train/eval overlap)`
-- **Baseline Command**: `TODO (e.g., python3 src/eval.py --split dev)`
+{{OBJECTIVE}}
 
-## 2. Data & Compute Boundaries
-- **Read-Only Source Manifests / Data**: `TODO`
-- **Large Artifacts / Checkpoints Target (inside the isolated workspace)**: `TODO (symlink into ./runs or ./data)`
-- **Authorized Node & GPU Cap**: `TODO (check the active cluster, partition, GPU limit and offline caches)`
+## Decision to make
 
-## 3. Hypothesis Tree
-Track seeds and evolved candidates in HYPOTHESIS_TREE.json. Record subset and full results separately.
-- [ ] **H0 (Baseline)**: Reproduce clean baseline and record exact metric in `EXPERIMENTS.tsv`.
-- [ ] **H1**: `TODO`
-- [ ] **H2**: `TODO`
-- [ ] **H3**: `TODO`
+- Primary metric, direction and minimum useful change
+- Guardrails and unacceptable regressions
+- Matched baseline, command and evaluation protocol
+- Evidence that would narrow or overturn the claim
 
-## 4. Verification & Stopping Protocol
-1. Lock the confirmed evaluation code and splits with lock_eval_protocol.py. Smoke-test every code change on a tiny slice before full runs.
-2. Run `astra_review` prior to multi-GPU or multi-hour training jobs.
-3. Log every completed run into `EXPERIMENTS.tsv` via `log_experiment.py`.
-4. Mark `"completed": true` in `RESEARCH_GOAL.json` only when primary + guardrail criteria and all enabled quality gates are verified. Document ablations and negative results in CANONICAL_STORYLINE.md.
+## Constraints
+
+- Approved inputs, frozen manifests and sealed data boundaries
+- Authorized cluster, partition, nodes, GPU limit, compute budget and deadlines
+- Isolated artifact paths, offline dependencies and resumable checkpoints
+- Existing queue, cluster-specific job IDs, expected artifacts and owner of the next check
+
+## First discriminating test
+
+| Explanation | Prediction under the same test | What would rule it out |
+| --- | --- | --- |
+| Proposed mechanism | | |
+| Strongest alternative | | |
+
+Specify the cheapest test, matched factors, seeds and stopping rule. Verify the evaluation lock and smoke-test the implementation. Run `astra_review` before multi-GPU, multi-hour or cross-node training. Record decisions in the scheduler and results in `EXPERIMENTS.tsv`. Keep the acceptance criteria consistent with `RESEARCH_GOAL.json`.
