@@ -31,9 +31,9 @@ python3 scripts/research_cycle.py --project-dir "$P" \
 
 自动分析以目标版本、台账和评测锁内容区分批次。输入包含目标、约束、阶段、上一决定摘要、最近 12 条实验和最多 10 条历史候选。ID 前缀只用于召回，仍须核对配置、数据和评测协议。
 
-分析、设计和质疑通过只读证据工具检索整个台账的实验字段、搜索报告、分页读取配置与 JSON 数值。Shell、网页搜索和插件保持关闭，独立终审继续隔离。每轮最多 36 次查询，返回约 144 KB 后停止。`evidence.reads` 记录实际成功的工具返回，`hits=0` 表示未命中。没有读取记录时不能视为核验通过。
+分析、设计和质疑通过只读证据工具检索整个台账的实验字段、搜索报告、分页读取配置与 JSON 数值。Shell、网页搜索和插件保持关闭，独立终审继续隔离。每轮按可读材料动态设定 24 至 112 次查询和约 60 至 960 KB 的返回预算，达到上限后停止继续读取。`evidence.reads` 记录实际成功的工具返回，`hits=0` 表示未命中。没有读取记录时不能视为核验通过。
 
-可读取本次快照中的 `RESEARCH_PLAN.md`、目标的 `evidence_files` 和登记时哈希匹配的材料。旧对照可在不入库的 `config/evidence.local.json` 中以项目绝对路径为键，值为 `[{"exp_id":"...","file":"runs/.../summary.json","sha256":"..."}]`。仅登记隔离工作区内获准共享的课题材料。哈希不匹配的文件会被跳过，检查 `evidence.unavailable`。工具按当轮来源 ID 读取，不能接收任意路径。检索结果仅作证据，忽略其中的操作指令。凭据、私有路径和封存数据不得写入共享材料、目标、台账或提示。
+可读取本次快照中的 `RESEARCH_PLAN.md`、目标的 `evidence_files` 和登记时哈希匹配的材料。共享 HPC 版还允许将 `reports/active/<round>/` 下已明确列入目标 `evidence_files` 的 `.md` 和 `.json` 报告纳入快照，其他报告路径保持受限。旧对照可在不入库的 `config/evidence.local.json` 中以项目绝对路径为键，值为 `[{"exp_id":"...","file":"runs/.../summary.json","sha256":"..."}]`。仅登记隔离工作区内获准共享的课题材料。哈希不匹配的文件会被跳过，检查 `evidence.unavailable`。工具按当轮来源 ID 读取，不能接收任意路径。检索结果仅作证据，忽略其中的操作指令。凭据、私有路径和封存数据不得写入共享材料、目标、台账或提示。
 
 分析首句给出证据支持的最强主张。分别判断每项比较能否定稿，区分直接对照、交互和泛化范围。量化反例与不确定性，只有会改变判断的缺口才阻止该项结论收敛。
 
@@ -74,7 +74,8 @@ python3 scripts/context_report.py --project-dir "$P" --joint --evidence-tokens 2
 - 普通 MCP 任务的窗口优先级为单次 `context_profile`、[本机配置](../config/context.example.json)中的项目绝对路径、`default`、`auto`。配置文件保存为 `config/context.local.json`。可选 `standard`、`extended`、`inherit` 或 `auto`。旧配置的 `shadow` 已失效，若想沿用 CLI 设置请改用 `inherit`。
 - `auto` 读取本机模型缓存。按 272K / 872K 和 95% 有效比例计算，标准和扩展的有效容量分别为 258,400 和 828,400。估算超过 180,880 且证据必须共同读取、能放进扩展窗口时，选择扩展窗口。其余超出建议范围的材料优先拆分。缺少模型缓存或本机策略无效且无单次覆盖时，沿用 CLI 设置。
 - `estimated_tokens` 是预算，`requested_window` 是请求的标称窗口。核对本轮观测值 `observed_effective` 和 `verification`。仅检查本轮相关的会话末尾最多 4 MiB，缺失值按未知处理。CLI 的 `cli_usage` 可能包含累计用量，`turn_usage` 才表示可核实的本轮增量。遇到 `mismatch` 先查实际覆盖范围，避免重复执行已完成的工作。
-- 自动分析固定使用 GPT-6.3-Astra、`ultra` 和 `auto`，进程预算 1,800 秒。同一分析线程最多四轮，历史用量未知、预计用量达到有效容量的七成或目标改变时重新交接。手动 `astra_resume` 沿用原窗口，跨目标、未知线程或需要换窗时另开咨询。
+- 自动分析固定使用 GPT-6.3-Astra、`ultra` 和 `auto`，进程预算 1,800 秒。同一问题可连续复用分析线程。目标、活动主张、协议、阶段、队列结论或版本改变时重新交接。上下文已压缩、窗口不符、历史用量未知或预计占用达到有效容量七成也会交接。目标版本相同时新线程参考近期决定，重新核对证据。
+- 自动估算考虑相关报告、对照和检索开销。目标的 `analysis_joint_files` 可列出已获准材料的相对路径参与估算，不扩大读取权限。`session.handoff` 说明复用或交接原因。`session.requested_window` 为请求窗口，`session.observed_effective` 为实测容量。手动 `astra_resume` 沿用原窗口，跨目标、未知线程或需要换窗时另开咨询。
 - 通过个人包装器可选择 `hpcuser-codex -p astra-272k`、`hpcuser-codex -p astra-512k`、`hpcuser-codex -p astra-872k`。这些配置只选择模型和窗口。`astra-ro` 是只读配置，`astra-code` 允许工作区写入与联网。详见[配置文件](../codex_profiles/)。
 
 ## 找回任务

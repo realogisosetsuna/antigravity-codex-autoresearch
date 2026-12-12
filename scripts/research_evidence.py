@@ -307,7 +307,9 @@ def serve(folder):
             calls += 1
             try:
                 _, req, opt = TOOLS[name]
-                if calls > 36 or used >= 144000:
+                if calls > pack.get("call_limit", 36) or used >= pack.get(
+                    "read_bytes", 144000
+                ):
                     raise ValueError
                 if not set(req) <= set(args) <= set(req + opt):
                     raise ValueError

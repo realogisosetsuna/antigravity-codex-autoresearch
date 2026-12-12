@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from ar_config import control_path, HUB_ROOT, get_runtime_profile, project_path
 from research_state import (
+    VERSION,
     GOAL,
     LEDGER,
     LOCK,
@@ -49,7 +50,60 @@ def job(job_id):
     return observed(project_path(private_root() / "jobs" / job_id))
 
 
-def launch(project, role, prompt, key, thread=None, schema=None):
+def epoch(p, g):
+    return (
+        read(control_path(p, "HYPOTHESIS_TREE.json"), {})
+        .get("epochs", {})
+        .get(str(g.get("goal_version")), {})
+    )
+
+
+def focus(p, g):
+    e = epoch(p, g)
+    active = sorted(
+        {
+            (t.get("claim", ""), t.get("family", ""))
+            for t in e.get("trials", {}).values()
+            if t.get("status") in ("reserved", "repair", "validation", "infra")
+        }
+    )
+    return digest(
+        [
+            VERSION,
+            version(g),
+            fingerprint(p / LOCK),
+            g.get("current_phase"),
+            active,
+            bool(e.get("queue_conclusion")),
+            e.get("stalls", 0) >= 2,
+        ]
+    )
+
+
+def prepare(p, g, role):
+    pack = evidence.build(p, g, evidence.trials(p))
+    # Budget retrievable lines, not the entire archive or private item-level tables.
+    latest = {x["exp_id"] for x in pack["rows"][-12:] + evidence.recall(pack["rows"])}
+    joint = set(g.get("analysis_joint_files", []))
+    sources = [
+        s
+        for s in pack["sources"].values()
+        if s["file"] in joint
+        or s["exp_id"] in latest
+        or s["exp_id"] in ("goal", "plan")
+        or role != "analysis"
+    ]
+    size = sum(len("\n".join(s["lines"]).encode()) for s in sources)
+    # Additional allowance for tool schemas, finding controls and paired summaries.
+    limit = min(960000, max(60000, size + 48000))
+    pack["read_bytes"] = limit
+    pack["call_limit"] = min(112, max(24, limit // 7500))
+    pack["partitioned"] = size + 48000 > limit
+    budget = dict(requires_joint_context=True, tool_tokens=16384 + (limit + 2) // 3)
+    return pack, dict(context_profile="auto", context_budget=budget)
+
+
+def launch(project, role, prompt, key, thread=None, schema=None, prepared=None):
     prof = get_runtime_profile()
     project = project_path(project)
     binary = bridge.find_codex_bin(prof)
@@ -74,10 +128,12 @@ def launch(project, role, prompt, key, thread=None, schema=None):
     for feature in ("shell_tool", "unified_exec", "apps", "plugins", "multi_agent"):
         cmd += ["--disable", feature]
     audit = {}
+    context = {
+        "context_profile": "auto",
+        "context_budget": {"requires_joint_context": True, "tool_tokens": 0},
+    }
     if role in ("analysis", "design", "challenge"):
-        pack = evidence.build(
-            project, read(control_path(project, GOAL), {}), evidence.trials(project)
-        )
+        pack, context = prepared or prepare(project, read(control_path(project, GOAL), {}), role)
         save(tmp / "evidence.json", pack)
         server = (
             "mcp_servers.evidence={command="
@@ -90,6 +146,8 @@ def launch(project, role, prompt, key, thread=None, schema=None):
         audit = dict(
             evidence_snapshot=digest(pack),
             source_count=len(pack["sources"]),
+            read_bytes=pack["read_bytes"],
+            partitioned=pack["partitioned"],
             unavailable=pack["unavailable"][:12],
         )
     cmd += ["--json", "-o", str(last)]
@@ -113,10 +171,7 @@ def launch(project, role, prompt, key, thread=None, schema=None):
         timeout_sec=1800,
         tmpdir=tmp,
         last_msg_path=last,
-        context_args={
-            "context_profile": "auto",
-            "context_budget": {"requires_joint_context": True, "tool_tokens": 0},
-        },
+        context_args=context,
         audit_extra={
             **audit,
             "research_role": role,
@@ -160,7 +215,9 @@ def packet(p, g, previous):
             k: clean(g.get(k))
             for k in ("objective", "constraints", "current_phase", "goal_version")
         },
-        "harvest_only": bool(g.get("approved_queue") and not g.get("queue_conclusion")),
+        "harvest_only": bool(
+            g.get("approved_queue") and not epoch(p, g).get("queue_conclusion")
+        ),
         "last_decision": evidence.clean(previous),
         "total_rows": len(rows),
         "recent": rows[-12:],
@@ -168,16 +225,25 @@ def packet(p, g, previous):
     }
 
 
-def reusable(p, r, entry, prompt):
+def reusable(p, r, entry, prompt, context=None):
     thread = r.get("thread_id")
-    if not thread or entry["turn"] >= 4 or r["state"] != "SUCCEEDED":
+    if not thread or r["state"] != "SUCCEEDED":
         return None
     past = bridge.windows.previous(str(p), p, thread)
-    if past.get("model") != MODEL or not past.get("history_tokens"):
+    if (
+        past.get("model") != MODEL
+        or not past.get("history_tokens")
+        or past.get("research_role") != "analysis"
+        or past.get("sandbox_mode") != "read-only"
+        or past.get("goal_revision") != entry.get("revision")
+        or r.get("context", {}).get("compactions")
+        or r.get("context", {}).get("verification") == "mismatch"
+    ):
+
         return None
     try:
         plan = bridge.windows.decide(
-            {"context_budget": {"requires_joint_context": True, "tool_tokens": 0}},
+            context or {},
             MODEL,
             prompt,
             p,
@@ -263,6 +329,18 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
                 return dict(
                     out,
                     analysis=r["last_message"],
+                    session={
+                        **{k: last.get(k) for k in ("turn", "handoff")},
+                        **{
+                            k: r.get("context", {}).get(k)
+                            for k in (
+                                "estimated_tokens",
+                                "requested_window",
+                                "observed_effective",
+                                "verification",
+                            )
+                        },
+                    },
                     evidence={
                         k: r.get(k)
                         for k in (
@@ -283,11 +361,32 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
         continuity = last.get("revision") == revision
         previous = last.get("reason", "")[:1500] if continuity else ""
         prompt = GUIDE + "\n" + json.dumps(packet(p, g, previous), ensure_ascii=False)
-        thread = reusable(p, r, last, prompt) if continuity else None
+        topic = focus(p, g)
+        prepared = prepare(p, g, "analysis")
+        related = continuity and topic == last.get("focus")
+        thread = reusable(p, r, last, prompt, prepared[1]) if related else None
+        handoff = (
+            "resume"
+            if thread
+            else ("capacity_or_telemetry" if related else "new_focus")
+        )
+        if not thread and continuity:
+            notes = [
+                evidence.clean(x["reason"])[:480]
+                for x in history[-4:-1]
+                if x["revision"] == revision and x.get("reason")
+            ]
+            prompt += (
+                "\nEarlier decisions for orientation only, recheck against current evidence: "
+                + json.dumps(notes, ensure_ascii=False)
+            )
+        bridge.windows.decide(prepared[1], MODEL, prompt, p, str(p), thread)
         entry = dict(
             revision=revision,
             key=key,
             role="analysis",
+            focus=topic,
+            handoff=handoff,
             turn=last["turn"] + 1 if thread else 1,
             created=now(),
         )
@@ -296,7 +395,7 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
         # A lost launch acknowledgement must never silently generate another billable job.
         history.append(entry)
         save(file, history)
-        entry["job_id"] = launch(p, "analysis", prompt, key, thread)
+        entry["job_id"] = launch(p, "analysis", prompt, key, thread, prepared=prepared)
         save(file, history)
         return dict(status="pending", job_id=entry["job_id"])
 
