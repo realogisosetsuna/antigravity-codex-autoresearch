@@ -3,7 +3,7 @@
 When working inside an Auto Research project (any repository containing `RESEARCH_PLAN.md` or `RESEARCH_GOAL.json`, or tasks under the Auto Research hub):
 
 1. **Closed-Loop Scientific Execution (ScientistTwo-Enhanced v2.0)**:
-   - Follow the two-fidelity funnel: `Limitation Diagnosis -> Subset Screening (Good / Engineer<=2 / Bad) -> Full-Set Multi-Benchmark Validation -> Single-Factor Attribution Ablation -> CoE Integrity Audit`.
+   - Call hypothesis_ctl.py next-wave before design. Honor harvest, wait, challenge and stop. Never fill quotas or promote historical labels. New trials require a current token and reservation.
    - Never alter locked evaluation harnesses or test split manifests (`EVAL_PROTOCOL.lock.json`) to inflate metrics.
    - Record every trial into `EXPERIMENTS.tsv` via `scripts/log_experiment.py` (with `--tier subset|full|ablation|rebuttal`, exact Git SHA, primary + guardrail metrics, and decision). Prune zero-gain complexity after ablation and report negative ablations faithfully in `CANONICAL_STORYLINE.md`.
    - Monitor long local or remote GPU jobs asynchronously via `schedule` + `scripts/cluster_ctl.py check-job` rather than `sleep` loops.

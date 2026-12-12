@@ -107,59 +107,9 @@ def build_storyline_seed_markdown(proj_name: str, rows: list[dict[str, str]]) ->
 
 
 def build_tree_from_history(proj_name: str, rows: list[dict[str, str]]) -> dict[str, Any]:
-    evolved_pool: list[dict[str, Any]] = []
-    best_id: str | None = None
-    for idx, r in enumerate(rows, start=1):
-        tier = r.get("tier") or infer_tier_from_v1_row(r)
-        dec = r.get("decision", "investigate")
-        eid = r.get("exp_id", f"exp_{idx:03d}")
-        if tier in ("baseline_sub", "baseline_full", "ablation", "rebuttal"):
-            continue
-        if dec in ("keep", "good"):
-            status = "full_good" if tier == "full" else "promoted_full"
-            if tier == "full":
-                best_id = eid
-        elif dec in ("discard", "bad"):
-            status = "bad"
-        else:
-            status = "engineer_refine"
-        evolved_pool.append(
-            {
-                "id": eid,
-                "pool": "evolved",
-                "round": 0,
-                "parent_ids": [r.get("parent_id", "-")] if r.get("parent_id") not in (None, "", "-") else [],
-                "title": eid,
-                "hypothesis": r.get("hypothesis", ""),
-                "trace_rationale": "Imported from v1 EXPERIMENTS.tsv history",
-                "status": status,
-                "stage": "full" if tier == "full" else "subset",
-                "engineer_rounds": 0,
-                "history": [
-                    {
-                        "timestamp": r.get("timestamp", ""),
-                        "stage": "full" if tier == "full" else "subset",
-                        "verdict": "good" if dec in ("keep", "good") else ("bad" if dec in ("discard", "bad") else "engineer"),
-                        "exp_id": eid,
-                        "metric": r.get("primary_metric", ""),
-                        "feedback": r.get("notes", ""),
-                    }
-                ],
-                "created_at": r.get("timestamp", dt.datetime.now().isoformat(timespec="seconds")),
-            }
-        )
-    return {
-        "schema_version": "2.0",
-        "project": proj_name,
-        "current_round": 1,
-        "max_evolution_rounds": 4,
-        "max_engineer_rounds": 2,
-        "target_full_winners": 3,
-        "selected_best_id": best_id,
-        "limitations": [],
-        "seed_pool": [],
-        "evolved_pool": evolved_pool[-60:],
-    }
+    # Import-only. Historical decisions never enter a current winner set.
+    return dict(schema_version="3.0", project=proj_name, revision=0, epochs={},
+                max_evolution_rounds=4, max_engineer_rounds=2, history=rows)
 
 
 def main() -> int:
@@ -207,7 +157,7 @@ def main() -> int:
     if not tree_path.is_file():
         tree_obj = build_tree_from_history(proj_dir.name, rows)
         tree_path.write_text(json.dumps(tree_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"  [CREATED] {tree_path} (imported {len(tree_obj['evolved_pool'])} recent lineage nodes)")
+        print(f"  [CREATED] {tree_path} (imported {len(tree_obj['history'])} recent lineage nodes)")
     else:
         print(f"  [KEEP]    {tree_path} already exists")
 

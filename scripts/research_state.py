@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ar_config import HUB_ROOT
 
-VERSION = "2.4.0"
+VERSION = "3.0.0"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"
@@ -142,6 +142,8 @@ def ledger_info(project):
         decisions.append([row["exp_id"], row["decision"]])
     tree = read(project / "HYPOTHESIS_TREE.json", {})
     hypotheses = {i["id"] for pool in ("seed_pool", "evolved_pool") for i in tree.get(pool, [])}
+    for epoch in tree.get("epochs", {}).values():
+        hypotheses.update(epoch["trials"])
     return {"columns": len(header), "known_schema": header in (HEADER_V1, HEADER_V2),
             "rows": max(0, len(lines)-1), "valid_ids": len(counts), "dirty": dirty,
             "malformed_lines": bad, "duplicates": [i for i, n in counts.items() if n > 1],

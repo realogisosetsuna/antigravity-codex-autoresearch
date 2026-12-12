@@ -409,23 +409,15 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str]) ->
         )
         check(g_rm.get("decision") == "deny", "PreToolUse blocks shell mutation of locked evaluation script (CoE I2)")
 
-        # 2. Dual-pool hypothesis tree & max_engineer_rounds=2 auto-prune
-        subprocess.run([PYTHON_BIN, str(hyp_py), "add-seed", "--project-dir", str(p_v2), "--id", "seed_low", "--title", "Low", "--hypothesis", "H low", "--novelty", "6.0"], check=True, capture_output=True)
-        subprocess.run([PYTHON_BIN, str(hyp_py), "add-seed", "--project-dir", str(p_v2), "--id", "seed_top", "--title", "Top", "--hypothesis", "H top", "--novelty", "9.4"], check=True, capture_output=True)
-        subprocess.run([PYTHON_BIN, str(hyp_py), "add-evolved", "--project-dir", str(p_v2), "--id", "evol_01", "--round", "1", "--title", "Ev1", "--hypothesis", "H ev", "--rationale", "Fix variance"], check=True, capture_output=True)
-        nw = json.loads(subprocess.check_output([PYTHON_BIN, str(hyp_py), "next-wave", "--project-dir", str(p_v2)], text=True))
-        picked_ids = [c["id"] for c in nw["candidates"]]
-        check(picked_ids == ["evol_01", "seed_top"], "hypothesis_ctl.py schedules balanced 1-evolved + top-novelty-seed wave", ",".join(picked_ids))
-
-        for _ in range(3):
-            subprocess.run(
-                [PYTHON_BIN, str(hyp_py), "verdict", "--project-dir", str(p_v2), "--id", "seed_low", "--verdict", "engineer", "--feedback", "tune lr"],
-                check=True,
-                capture_output=True,
-            )
-        tree_after = json.loads((p_v2 / "HYPOTHESIS_TREE.json").read_text(encoding="utf-8"))
-        low_item = next(x for x in tree_after["seed_pool"] if x["id"] == "seed_low")
-        check(low_item["status"] == "bad", "hypothesis_ctl.py auto-prunes candidate exceeding max_engineer_rounds=2")
+        # No generation on inactive projects or exhausted budgets.
+        cmd=[PYTHON_BIN,str(hyp_py),"next-wave","--project-dir",str(p_v2)]
+        nw=json.loads(subprocess.check_output(cmd,text=True))
+        check(nw["action"]=="closed" and not nw["candidates"],"no wave on inactive goals")
+        tree=p_v2/"HYPOTHESIS_TREE.json"
+        old=tree.read_text()
+        tree.write_text(json.dumps(dict(json.loads(old),max_evolution_rounds=0)))
+        check(json.loads(subprocess.check_output(cmd,text=True))["budget"]["rounds"]==0,"zero exploration budget respected")
+        tree.write_text(old)
 
         # 3. 4-Pillar CoE Integrity Audit & Quality-Gated Stop Hook
         subprocess.run([PYTHON_BIN, str(LOG_PY), "--project-dir", str(p_v2), "--exp-id", "exp00_base", "--tier", "baseline_full", "--hypothesis", "Base", "--metric", "f1=0.80", "--decision", "baseline"], check=True, capture_output=True)

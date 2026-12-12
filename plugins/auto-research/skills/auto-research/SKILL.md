@@ -43,15 +43,11 @@ python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/migrate_project_v2.p
 ```
 (`log_experiment.py` and `stop_goal_gate.py` natively support BOTH 10-column v1 and 13-column v2 schemas.)
 
-## 2. Two-Fidelity Dual-Pool Discovery Loop (`Subset -> Engineer(<=2) -> Full-Set`)
+## 2. Evidence-driven discovery
 
-1. **Limitation-First Seed Pool + Balanced Waves (`HYPOTHESIS_TREE.json`)**:
-   - Use `scripts/hypothesis_ctl.py` (or `run_workflow` on `workflows/evolutionary_discovery_wave.py`) to extract root mathematical/structural baseline limitations with `astra_consult` (`ultra`) + `search_web` novelty scoring.
-   - Each wave tests **1 trace-evolved hypothesis (Exploitation, informed by both `good` and `bad` runs) + 1 fresh top-novelty seed (Exploration)** on a fast representative **Subset** (`--tier subset`) first.
-2. **Bounded Tri-State Subset Critic (`good` / `engineer` / `bad`)**:
-   - `good`: consistently beats reproduced subset baseline -> promote to `--tier full` across all multi-dataset benchmarks!
-   - `engineer`: promising mechanism needing scale/LR/numerical tuning -> bounded to **at most 2 engineering rounds** (`hypothesis_ctl.py verdict` auto-prunes on round 3).
-   - `bad`: fundamentally inferior -> prune immediately and log failure lesson.
+Run scripts/hypothesis_ctl.py next-wave --project-dir PROJECT first. Both discovery workflows use this scheduler. Harvest approved jobs and resolve pending validation first. Read scripts/research_cycle.py and record your decision and reason before new design. The workflow requests a read-only Astra proposal or independent challenge and returns a job receipt. Revisit after it finishes. Never invent a missing response or re-submit on a timeout.
+
+Use the returned token for reserve and verdict. Only one discriminating design is eligible at a time. Check control availability, constraints, predictions and expected effect. Close infeasible branches. Delegate implementation and tests to astra_code in a worktree. A reservation never authorizes GPU use by itself. Log results with parent ID, stage, seed and evidence. After two inconclusive tests allow at most one independent discriminator. Do not use historical wins, renames or infra faults to change the evidence count.
 
 ## 3. Mandatory Attribution Ablation, Paper Orchestra & 4-Pillar CoE Gate
 

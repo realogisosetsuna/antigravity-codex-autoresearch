@@ -196,7 +196,7 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
                 same
                 and job_id == last["job_id"]
                 and status == "SUCCEEDED"
-                and not last.get("decision")
+                and last.get("decision") in (None,"defer")
                 and ack in CHOICES
                 and reason.strip()
             ):
