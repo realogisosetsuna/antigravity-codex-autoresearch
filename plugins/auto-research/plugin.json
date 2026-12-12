@@ -1,7 +1,7 @@
 {
   "name": "auto-research",
   "displayName": "Auto Research & Astra Bridge",
-  "version": "3.6.0",
+  "version": "3.6.1",
   "author": "realogisosetsuna",
   "repository": "https://github.com/realogisosetsuna/antigravity-codex-autoresearch",
   "description": "Versioned research orchestration with Carbon and GPT-6.3-Astra. Evidence batches trigger Astra analysis, followed by bounded experiment design, controlled attribution and independent review.",

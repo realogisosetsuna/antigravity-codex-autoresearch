@@ -162,3 +162,14 @@ class CycleTests(unittest.TestCase):
         )
         self.assertFalse(r["source_read"])
         self.assertEqual(r["paired_checks"], 1)
+
+    def test_parallel_receipt_summary(self):
+        reads = [dict(tool="read_source", hits=1)] * 155 + [
+            dict(tool="paired_statistics", check=dict(delta=1), hits=1)
+        ]
+        receipt = dict(reads=reads)
+        self.assertEqual(c.coverage(receipt)["successful_reads"], 156)
+        report = c.evidence_report(receipt)
+        self.assertEqual(report["read_count"], 156)
+        self.assertTrue(report["sampled"])
+        self.assertEqual(report["reads"][-1]["tool"], "paired_statistics")

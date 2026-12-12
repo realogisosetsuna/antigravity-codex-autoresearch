@@ -110,3 +110,23 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             run("A,B")
         self.assertFalse(paired.index(dict(dev=[dict(id="x"), dict(id="x")]), e.DENY))
+
+    def test_soft_budget_and_comparison(self):
+        pack = e.build(self.p, self.g, [])
+        pack.update(call_limit=1, read_bytes=1, soft_budget=True)
+        save(self.p / "evidence.json", pack)
+        q = dict(
+            id=1,
+            method="tools/call",
+            params=dict(
+                name="compare_metrics", arguments=dict(query="score", sources="s2")
+            ),
+        )
+        raw = subprocess.check_output(
+            [sys.executable, e.__file__, str(self.p)],
+            text=True,
+            input=(json.dumps(q) + "\n") * 160,
+        )
+        self.assertEqual(raw.count("score=12"), 160)
+        self.assertEqual(raw.count("Estimated read budget reached"), 1)
+        self.assertEqual(len((self.p / "reads.jsonl").read_text().splitlines()), 160)

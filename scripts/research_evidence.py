@@ -220,6 +220,11 @@ TOOLS = {
         ["query"],
         ["offset"],
     ),
+    "compare_metrics": (
+        "Read numeric JSON metrics across source IDs in one call. Query uses space-separated required substrings, e.g. a split and metric. Optional sources is a comma-separated ID list. Results include original paths and line numbers.",
+        ["query"],
+        ["sources", "offset"],
+    ),
     "read_source": (
         "Read a source by ID from list_sources. Offset is zero-based line number.",
         ["source"],
@@ -253,6 +258,21 @@ def lookup(pack, name, args):
             for k, s in pack["sources"].items()
             for i, line in enumerate(s["lines"])
             if query in line.lower()
+        ]
+    elif name == "compare_metrics":
+        subset = (
+            {k.strip() for k in args["sources"].split(",")}
+            if args.get("sources")
+            else set(pack["sources"])
+        )
+        if not query.strip() or not subset <= set(pack["sources"]):
+            raise ValueError
+        hits = [
+            (k, s["exp_id"], i, line)
+            for k, s in pack["sources"].items()
+            if k in subset and s["file"].endswith(".json") and "samples" not in s
+            for i, line in enumerate(s["lines"], 1)
+            if all(q in line.lower() for q in query.split())
         ]
     elif name == "read_source":
         s = pack["sources"][args["source"]]
@@ -294,6 +314,7 @@ def serve(folder):
             )
         )
     used = calls = 0
+    warned = False
     for line in sys.stdin:
         msg = json.loads(line)
         if "id" not in msg:
@@ -315,13 +336,19 @@ def serve(folder):
             calls += 1
             try:
                 _, req, opt = TOOLS[name]
-                if calls > pack.get("call_limit", 36) or used >= pack.get(
+                over = calls > pack.get("call_limit", 36) or used >= pack.get(
                     "read_bytes", 144000
-                ):
-                    raise ValueError
+                )
+                if over and not pack.get("soft_budget"):
+                    raise OverflowError
                 if not set(req) <= set(args) <= set(req + opt):
                     raise ValueError
                 value = lookup(pack, name, args)
+                if over and not warned:
+                    value["notice"] = (
+                        "Estimated read budget reached. Continue as needed. Prefer targeted queries or compare_metrics."
+                    )
+                    warned = True
                 text = json.dumps(value, ensure_ascii=False)
                 used += len(text.encode())
                 with (folder / "reads.jsonl").open("a") as out:
@@ -353,9 +380,12 @@ def serve(folder):
                         file=out,
                     )
                 error = False
+            except OverflowError:
+                error = True
+                text = "Scoped read budget exhausted."
             except (KeyError, AttributeError, IndexError, ValueError, TypeError):
                 error = True
-                text = "Invalid request, unavailable source or read budget exhausted."
+                text = "Invalid arguments, unavailable source or mismatched comparison. Check list_sources, split, metric and seeds."
             reply["result"] = dict(
                 isError=error, content=[dict(type="text", text=text)]
             )
