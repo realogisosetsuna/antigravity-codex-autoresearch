@@ -632,18 +632,6 @@ def test_hooks_and_project_lifecycle(
 
 def test_workflow_outputs(project: Path) -> None:
     """Run the dynamic scripts with deterministic local substitutes for the agent API."""
-    async def parallel(items, fn):
-        return await asyncio.gather(*(fn(item) for item in items))
-
-    async def agent(prompt, *, schema, role):
-        if role == "Astra Attribution Critic":
-            return {"candidate_exp_id": "exp01_win", "verdict": "clean"}
-        if role == "Area Chair Meta-Reviewer":
-            return {"meta_decision": "Accept", "avg_score": 10}
-        if role in ("Astra_Ultra_Reviewer", "Carbon_Literature_Reviewer"):
-            return {"score_1_to_10": 8 if role.startswith("Astra") else 7}
-        raise AssertionError(role)
-
     def run_workflow(name: str, **options):
         path = HUB / "workflows" / (name + ".py")
         script = compile(path.read_text(encoding="utf-8"), str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
@@ -651,7 +639,6 @@ def test_workflow_outputs(project: Path) -> None:
         scope = {
             "args": {"project_dir": str(project), **options}, "WORKSPACES": [str(project)],
             "phase": lambda _: None, "log": lambda _: None, "print": output.append,
-            "agent": agent, "parallel": parallel,
         }
         with patch.object(sys, "path", sys.path.copy()), patch.dict(os.environ, AUTO_RESEARCH_HOME=str(HUB)):
             pending = eval(script, scope)
@@ -666,12 +653,15 @@ def test_workflow_outputs(project: Path) -> None:
     ))
     for name in ("evolutionary_discovery_wave", "dual_hypothesis_tournament"):
         check(run_workflow(name, generate=False) == expected, f"{name} matches the scheduler preview")
-    for name, filename in (("ablation_attribution_critic", "ablation_attribution_report.json"),
-                           ("peer_review_rebuttal_loop", "peer_review_report.json")):
-        result = run_workflow(name)
-        saved = json.loads((project / "runs" / filename).read_text())
-        check(result == saved, f"{name} saves the exact report consumed by Stop")
-    check(saved["avg_score"] == 7.5, "Peer review averages independent reviewer scores")
+    import review_evidence as review
+    result = run_workflow("ablation_attribution_critic", claims=[{"claim": "unverified"}])
+    check(result["verdict"] == "narrow_or_uncertain", "Incomplete controls cannot establish attribution")
+    with patch.object(review, "peer", return_value={"status": "pending"}) as peer:
+        check(run_workflow("peer_review_rebuttal_loop") == {"status": "pending"} and peer.called,
+              "Peer review workflow uses the host receipt verifier")
+    (project / review.PEER).write_text(json.dumps({"avg_score": 10, "outcome": "sufficient"}))
+    check(bool(review.check(project, {"quality_gates": {"require_peer_review": True}})),
+          "Unverified review JSON cannot pass a gate")
 
 
 def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mock_ws: Path) -> None:
@@ -802,12 +792,12 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
 
         renew_audit()
         check(run_json_hook(STOP_HOOK, payload, mock_cfg_env)["decision"] == "continue",
-              "Review score below the configured threshold blocks completion")
-        g2["quality_gates"]["min_review_score"] = 7.5
+              "Unsupported claims and unverified reviews block completion")
+        g2["quality_gates"].update(require_ablation_attribution=False, require_peer_review=False)
         goal_p2.write_text(json.dumps(g2))
         renew_audit()
         check(run_json_hook(STOP_HOOK, payload, mock_cfg_env)["decision"] == "stop",
-              "Full winner plus all four quality gates allow completion")
+              "Only required gates apply after the audit is renewed")
         g2["min_experiments"] = 3
         g2["conversation_id"] = "test-research"
         goal_p2.write_text(json.dumps(g2))
