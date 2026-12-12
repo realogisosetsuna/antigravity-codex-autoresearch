@@ -26,6 +26,10 @@ def summary(project):
         except (ValueError, OSError, AttributeError):
             continue
     result = {"jobs": len(rows)}
+    result["roles"] = dict(Counter(j.get("research_role", "manual") for j, _ in rows))
+    from research_state import state_dir
+    history = read(state_dir(project) / "collaboration.json", [])
+    result["decisions"] = dict(Counter(h["decision"] for h in history if h.get("decision")))
     for key in ("profile", "verification", "suggested", "observed_effective"):
         result[key] = dict(Counter(str(p.get(key) or "unknown") for _, p in rows))
     result["measured_turns"] = sum("input_tokens" in p.get("turn_usage", {}) for _, p in rows)

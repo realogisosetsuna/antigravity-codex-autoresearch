@@ -2,6 +2,7 @@
   "schema_version": "2.1",
   "goal_version": 1,
   "research_mode": "enforce",
+  "codex_collaboration": true,
   "constraints": {},
   "evidence_files": [],
   "project": "{{PROJECT_NAME}}",

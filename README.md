@@ -1,6 +1,6 @@
-# Antigravity × Codex Auto Research Hub (`v2.3` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v2.4` — ScientistTwo-Enhanced)
 
-一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.3）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
+一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v2.4）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
 
 ---
 
@@ -24,7 +24,7 @@ codex -p astra-872k
 
 | context_profile | 新任务行为 |
 |---|---|
-| 省略 | 读取项目策略，默认 shadow，仅建议并继承 CLI 设置 |
+| 省略 | 读取项目策略，默认 auto，按预算实际选窗 |
 | inherit | 继承 CLI 设置 |
 | standard | 指定当前模型的默认窗口 |
 | extended | 指定当前模型允许的最大窗口 |
@@ -46,7 +46,7 @@ codex -p astra-872k
 
 - 从 `models_cache.json` 读取模型上限和有效比例。缺失时保留 CLI 原设置并给出原因。以 Astra 6.3 的 272000、872000 和 95% 为例，标准有效预算 258400 的 70% 为 180880。预估超过这一值且必须联合对照时，auto 选择 872000。可分块的任务建议拆分。若预估超过自动选择的容量，先返回拆分提示，不启动任务。推理档位与窗口独立选择。
 - 提示按 UTF-8 字节数除以三向上取整。新对话暂留 16384 给系统说明，工具和回答默认各留 16384 和 8192。估计值不代表实际输入。续接优先沿用当前项目同一线程的窗口及最近一次用量，换档时新开线程并交接目标、约束、对照、证据和待办。无记录的旧线程保持 CLI 原行为。
-- 可将 `config/context.example.json` 复制为 Git 忽略的 `config/context.local.json`，按项目真实根目录选择策略。优先级从高到低为本次参数、单项目策略、default、shadow。回退时将策略改为 shadow 或 inherit。模型缓存与项目策略均按调用读取。
+- 可将 `config/context.example.json` 复制为 Git 忽略的 `config/context.local.json`，按项目真实根目录选择策略。优先级从高到低为本次参数、单项目策略、default、auto。显式继承 CLI 时选 inherit。模型缓存与项目策略均按调用读取。
 - 私有任务状态的 `context` 保存估计、选择理由、请求值、客户端有效值及验证状态。`cli_usage` 可包含该线程的累计值。`turn_usage` 仅在能够计算时记录本轮增量。用量和压缩次数缺失时保持未知。窗口回执与预期不同会标记 mismatch，不自动重放。只查询指定线程的本地用量事件，仅读取尾部至多 4 MiB，不复制会话原文。
 
 预览策略与汇总本项目数据，无需调用模型或 GPU
@@ -233,3 +233,13 @@ python3 ~/auto_research/scripts/cluster_ctl.py status
   tail -n 20 "$state/logs/hooks.log"
   ```
 - **意外中断接续**：`agy-research -P <topic> -t ar_my_topic -- -c` 恢复最近对话，或直接在新会话中指示读取 `projects/<topic>` 下的 `RESEARCH_PLAN.md`、`EXPERIMENTS.tsv` 与存活训练 PID 无损续跑。
+
+## v2.4 协作记录
+
+已绑定主控的活跃目标启用 codex_collaboration 后，记录实验和 Stop 检查会按目标、协议、台账摘要触发只读分析。分析只带最近 12 行的选定字段和上次决定，不能替代完整论文审查。新结果在任务运行期间合并到下一次触发。相同目标最多续接四轮，历史用量未知、超过有效容量七成或目标变化会新开分析线程。手动对话仍按调用参数管理。
+
+    python3 scripts/research_cycle.py --project-dir "$P" --submit
+    python3 scripts/research_cycle.py --project-dir "$P" --job-id "$JOB" --ack adapt --reason "$WHY"
+    python3 scripts/context_report.py --project-dir "$P"
+
+主控读完后记录 accept、adapt、reject 或 defer 和理由。已失败的批次显式 --retry 一次。派单状态不明时先查私有任务记录。分析无权提交训练、揭盲或合入代码。新算法实现和对应测试优先交给 astra_code 独立工作树，Carbon 负责检查差异并执行计划。

@@ -37,7 +37,7 @@ FIELDS = {
     "context_profile": {
         "type": "string",
         "enum": list(PROFILES),
-        "description": "Omit for project policy (default shadow recommendation). inherit uses CLI settings. standard/extended request the model's default/maximum. auto considers context_budget independently of reasoning effort. Resume retains the thread window.",
+        "description": "Omit for project policy (default auto). inherit uses CLI settings. standard/extended request the model's default/maximum. auto considers context_budget independently of reasoning effort. Resume retains the thread window.",
     },
     "context_budget": BUDGET,
 }
@@ -64,8 +64,8 @@ def limits(model):
 def policy(project):
     try:
         config = read(HUB_ROOT / "config/context.local.json", {})
-        selected = config.get("projects", {}).get(str(project), config.get("default", "shadow"))
-        if selected in (*PROFILES, "shadow"):
+        selected = config.get("projects", {}).get(str(project), config.get("default", "auto"))
+        if selected in PROFILES:
             return selected
     except (ValueError, OSError, AttributeError):
         pass

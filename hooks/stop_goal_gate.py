@@ -201,6 +201,10 @@ def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
         return None
     if not cfg.get("active"):
         return None
+    from research_cycle import notify
+    notice = notify(project)
+    if notice:
+        return notice
     missing = issues(project, cfg, ledger_info(project), read(project / AUDIT, {}))
     if missing:
         return ("[Auto-Research] Pending verification. Reconcile the current goal and evidence before "

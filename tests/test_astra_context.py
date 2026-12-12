@@ -32,7 +32,11 @@ class WindowTests(unittest.TestCase):
         self.project.mkdir()
         for mock in (
             patch.object(ctx, "HUB_ROOT", self.root),
-            patch.dict(os.environ, CODEX_HOME=str(self.root), AR_STATE_HOME=str(self.root / "state")),
+            patch.dict(
+                os.environ,
+                CODEX_HOME=str(self.root),
+                AR_STATE_HOME=str(self.root / "state"),
+            ),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -40,18 +44,25 @@ class WindowTests(unittest.TestCase):
         save(self.cache, {"models": [LIMITS]})
 
     def plan(self, profile=None, amount=0, joint=True, thread=None, **kw):
-        args = {"context_budget": {"evidence": {"results": amount}, "requires_joint_context": joint}, **kw}
+        args = {
+            "context_budget": {
+                "evidence": {"results": amount},
+                "requires_joint_context": joint,
+            },
+            **kw,
+        }
         if profile is not None:
             args["context_profile"] = profile
         return ctx.decide(args, MODEL, "", self.project, "client", thread)
 
-    def test_shadow_and_boundary(self):
+    def test_auto_and_boundary(self):
         baseline = self.plan()
-        self.assertEqual(baseline["profile"], "shadow")
+        self.assertEqual(baseline["profile"], "auto")
         count = 180880 - baseline["estimated_tokens"]
         self.assertEqual(self.plan("auto", count)["requested_window"], 272000)
         self.assertEqual(self.plan("auto", count + 1)["requested_window"], 872000)
-        for profile in (None, "inherit"):
+        self.assertEqual(self.plan(None, count + 1)["requested_window"], 872000)
+        for profile in ("inherit",):
             shadow = self.plan(profile, count + 1)
             self.assertIsNone(shadow["requested_window"])
             self.assertEqual(shadow["suggested"], "extended")
@@ -61,7 +72,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.plan("extended", 0)["expected_effective"], 828400)
         with self.assertRaisesRegex(ValueError, "Split"):
             self.plan("auto", 900000)
-        self.assertIsNone(self.plan(None, 900000)["requested_window"])
+        self.assertIsNone(self.plan("inherit", 900000)["requested_window"])
         with self.assertRaisesRegex(ValueError, "Split"):
             self.plan("auto", 320000, False)
 
@@ -78,12 +89,22 @@ class WindowTests(unittest.TestCase):
 
     def test_effort_does_not_affect_context(self):
         for effort in ("high", "ultra", "persistent"):
-            self.assertEqual(self.plan("auto", 1, reasoning_effort=effort)["requested_window"], 272000)
-            self.assertEqual(self.plan("auto", 200000, reasoning_effort=effort)["requested_window"], 872000)
+            self.assertEqual(
+                self.plan("auto", 1, reasoning_effort=effort)["requested_window"],
+                272000,
+            )
+            self.assertEqual(
+                self.plan("auto", 200000, reasoning_effort=effort)["requested_window"],
+                872000,
+            )
 
     def test_limits_missing_or_other_model(self):
         self.assertIsNone(ctx.limits("another-model"))
-        for text in ("invalid", "{}", json.dumps({"models": [dict(LIMITS, max_context_window=0)]})):
+        for text in (
+            "invalid",
+            "{}",
+            json.dumps({"models": [dict(LIMITS, max_context_window=0)]}),
+        ):
             self.cache.write_text(text)
             self.assertEqual(self.plan("extended")["reason"], "missing_model_limits")
             self.assertIsNone(self.plan("auto", 200000)["requested_window"])
@@ -120,7 +141,9 @@ class WindowTests(unittest.TestCase):
 
     def test_usage_filtering(self):
         thread = "01a266f0-0000-7000-8000-000000000000"
-        target = self.root / "sessions/2026/12/12" / ("rollout-date-" + thread + ".jsonl")
+        target = (
+            self.root / "sessions/2026/12/12" / ("rollout-date-" + thread + ".jsonl")
+        )
         target.parent.mkdir(parents=True)
 
         def event(kind, **kw):
@@ -139,7 +162,10 @@ class WindowTests(unittest.TestCase):
                     event("agent_message", text="PRIVATE"),
                     event(
                         "token_count",
-                        info=dict(model_context_window=258400, last_token_usage={"total_tokens": 4532}),
+                        info=dict(
+                            model_context_window=258400,
+                            last_token_usage={"total_tokens": 4532},
+                        ),
                     ),
                 ]
             )
@@ -170,7 +196,9 @@ class WindowTests(unittest.TestCase):
         import datetime
 
         thread = "01a266f0-0001-7000-8000-000000000001"
-        target = self.root / "sessions/2026/12/12" / ("rollout-date-" + thread + ".jsonl")
+        target = (
+            self.root / "sessions/2026/12/12" / ("rollout-date-" + thread + ".jsonl")
+        )
         target.parent.mkdir(parents=True)
 
         def usage(second, total):
@@ -178,13 +206,18 @@ class WindowTests(unittest.TestCase):
                 dict(
                     timestamp=f"2026-12-11T21:09:{second}Z",
                     type="event_msg",
-                    payload=dict(type="token_count", info=dict(total_token_usage={"input_tokens": total})),
+                    payload=dict(
+                        type="token_count",
+                        info=dict(total_token_usage={"input_tokens": total}),
+                    ),
                 )
             )
 
         target.write_text(usage(10, 13000) + "\n" + usage(30, 27000))
         start = datetime.datetime.fromisoformat("2026-12-11T21:09:20+00:00").timestamp()
-        self.assertEqual(ctx.session_metrics(thread, start)["turn_usage"]["input_tokens"], 14000)
+        self.assertEqual(
+            ctx.session_metrics(thread, start)["turn_usage"]["input_tokens"], 14000
+        )
 
     def test_private_summary(self):
         import context_report
@@ -198,7 +231,9 @@ class WindowTests(unittest.TestCase):
                     attempt=1,
                     last_message="PRIVATE",
                     context=dict(
-                        profile="auto", observed_effective=258400, turn_usage=dict(input_tokens=1234)
+                        profile="auto",
+                        observed_effective=258400,
+                        turn_usage=dict(input_tokens=1234),
                     ),
                 ),
             )
@@ -234,11 +269,18 @@ class WindowTests(unittest.TestCase):
                     ctx.thread_file(m.runtime.client_scope()[0], self.project, "t"),
                     dict(window=872000, model=MODEL),
                 )
-                args = dict(cwd=str(self.project), prompt="test", **extra, context_profile="extended")
+                args = dict(
+                    cwd=str(self.project),
+                    prompt="test",
+                    **extra,
+                    context_profile="extended",
+                )
                 self.assertFalse(m.TOOL_HANDLERS[tool](args)[1])
                 meta, cfg = submitted[-1]
                 self.assertEqual(meta["context"]["requested_window"], 872000)
                 self.assertEqual(cfg["cmd"].count("model_context_window=872000"), 1)
                 self.assertIn('model_reasoning_effort="ultra"', cfg["cmd"])
-            self.assertFalse(m.handle_astra_consult(dict(cwd=str(self.project), prompt="old"))[1])
-            self.assertFalse(any("model_context_window" in arg for arg in submitted[-1][1]["cmd"]))
+            self.assertFalse(
+                m.handle_astra_consult(dict(cwd=str(self.project), prompt="old"))[1]
+            )
+            self.assertIn("model_context_window=272000", submitted[-1][1]["cmd"])

@@ -1,5 +1,5 @@
 {
-  "default": "shadow",
+  "default": "auto",
   "projects": {
     "/absolute/path/to/opted-in-project": "auto"
   }

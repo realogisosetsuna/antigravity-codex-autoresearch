@@ -200,7 +200,12 @@ def main() -> int:
         parser.error("--exp-id, --hypothesis, and --metric are required unless --show or --summary is passed.")
 
     with exclusive(state_dir(proj_dir) / ".ledger.lock"):
-        return append_trial(proj_dir, tsv_path, args)
+        code = append_trial(proj_dir, tsv_path, args)
+    from research_cycle import notify
+    notice = notify(proj_dir)
+    if notice:
+        print(notice)
+    return code
 
 
 def append_trial(proj_dir, tsv_path, args):

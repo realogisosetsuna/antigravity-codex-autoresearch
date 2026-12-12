@@ -6,8 +6,8 @@ Runs under Antigravity's host Language Server (`ls_core`) outside the terminal s
 while enforcing strict Codex-side sandboxing (`read-only` or `workspace-write`) on every call
 so Codex never inherits global `danger-full-access`.
 
-v2.3 Architecture:
-- Independent per-call context budgets, shadow recommendations and resume continuity.
+Architecture:
+- Independent per-call context budgets, automatic selection and resume continuity.
 - Durable per-client jobs. Detached supervisors handle timeouts, recovery and cancellation.
 - Use ultra for bounded research advice. Persistent jobs are opt-in and always return a job ID.
 - Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
@@ -289,11 +289,15 @@ def start_codex_job(
     audit_extra: dict[str, Any] | None = None,
 ) -> Path:
     env = os.environ.copy()
+    for name in ("GOOGLE_API_KEY","GEMINI_API_KEY","GOOGLE_GEMINI_BASE_URL","GEMINI_BASE_URL"):
+        env.pop(name, None)
+    if (audit_extra or {}).get("research_role"):
+        env["CUDA_VISIBLE_DEVICES"] = ""
     local_bin = str(USER_HOME / ".local" / "bin")
     if local_bin not in env.get("PATH", "").split(":"):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
     apply_smart_proxy_env(env)
-    if prompt_stdin and (cwd / GOAL).is_file() and mode(cwd) == "enforce":
+    if prompt_stdin and not (audit_extra or {}).get("research_role") and (cwd / GOAL).is_file() and mode(cwd) == "enforce":
         goal = read(cwd / GOAL)
         status = read(state_dir(cwd) / "status.json", {})
         context = {k:goal.get(k) for k in ("goal_version", "objective", "constraints", "current_phase")}
@@ -304,7 +308,7 @@ def start_codex_job(
 
     try:
         plan = windows.decide(context_args or {}, model, prompt_stdin, runtime.project_root(cwd),
-                              runtime.client_scope()[0], (audit_extra or {}).get("fallback_thread_id"))
+                              str(cwd) if (audit_extra or {}).get("research_role") else runtime.client_scope()[0], (audit_extra or {}).get("fallback_thread_id"))
         if plan["requested_window"] is not None:
             pos = cmd.index("--json")
             cmd = cmd[:pos] + ["-c", f'model_context_window={plan["requested_window"]}'] + cmd[pos:]
