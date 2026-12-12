@@ -19,10 +19,8 @@ from __future__ import annotations
 
 import argparse
 import collections
-import datetime as dt
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,6 +28,7 @@ from typing import Any
 HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
 from ar_config import project_path  # noqa: E402
+from research_state import atomic, save  # noqa: E402
 from lock_eval_protocol import cmd_lock  # noqa: E402
 from log_experiment import HEADER_V1, HEADER_V2, clean_cell, infer_tier_from_v1_row, legacy_tags, parse_ledger  # noqa: E402
 
@@ -108,62 +107,9 @@ def build_storyline_seed_markdown(proj_name: str, rows: list[dict[str, str]]) ->
 
 
 def build_tree_from_history(proj_name: str, rows: list[dict[str, str]]) -> dict[str, Any]:
-    evolved_pool: list[dict[str, Any]] = []
-    best_id: str | None = None
-    for idx, r in enumerate(rows, start=1):
-        tier = r.get("tier") or infer_tier_from_v1_row(r)
-        dec = r.get("decision", "investigate")
-        eid = r.get("exp_id", f"exp_{idx:03d}")
-        if tier in ("baseline_sub", "baseline_full", "ablation", "rebuttal"):
-            continue
-        if dec in ("keep", "good"):
-            status = "full_good" if tier == "full" else "promoted_full"
-            if tier == "full":
-                best_id = eid
-        elif dec in ("discard", "bad"):
-            status = "bad"
-        else:
-            status = "engineer_refine"
-        tags = legacy_tags(r)
-        parent = r.get("parent_id") or tags.get("parent")
-        round_idx = r.get("round_idx") or tags.get("round", "")
-        evolved_pool.append(
-            {
-                "id": eid,
-                "pool": "evolved",
-                "round": int(round_idx) if round_idx.isdigit() else 0,
-                "parent_ids": [parent] if parent and parent != "-" else [],
-                "title": eid,
-                "hypothesis": r.get("hypothesis", ""),
-                "trace_rationale": "Imported from v1 EXPERIMENTS.tsv history",
-                "status": status,
-                "stage": "full" if tier == "full" else "subset",
-                "engineer_rounds": 0,
-                "history": [
-                    {
-                        "timestamp": r.get("timestamp", ""),
-                        "stage": "full" if tier == "full" else "subset",
-                        "verdict": "good" if dec in ("keep", "good") else ("bad" if dec in ("discard", "bad") else "engineer"),
-                        "exp_id": eid,
-                        "metric": r.get("primary_metric", ""),
-                        "feedback": r.get("notes", ""),
-                    }
-                ],
-                "created_at": r.get("timestamp", dt.datetime.now().isoformat(timespec="seconds")),
-            }
-        )
-    return {
-        "schema_version": "2.0",
-        "project": proj_name,
-        "current_round": max((c["round"] for c in evolved_pool), default=0),
-        "max_evolution_rounds": 4,
-        "max_engineer_rounds": 2,
-        "target_full_winners": 3,
-        "selected_best_id": best_id,
-        "limitations": [],
-        "seed_pool": [],
-        "evolved_pool": evolved_pool[-60:],
-    }
+    # Import-only. Historical decisions never enter a current winner set.
+    return dict(schema_version="3.0", project=proj_name, revision=0, epochs={},
+                max_evolution_rounds=4, max_engineer_rounds=2, history=rows)
 
 
 def main() -> int:
@@ -185,7 +131,7 @@ def main() -> int:
         print(f"Error: project directory does not exist: {proj_dir}", file=sys.stderr)
         return 1
 
-    tsv_path = proj_dir / "EXPERIMENTS.tsv"
+    tsv_path = project_path(proj_dir / "EXPERIMENTS.tsv")
     hdr, rows = parse_ledger(tsv_path)
     if hdr not in (HEADER_V1, HEADER_V2):
         p.error("Expected a v1 or v2 EXPERIMENTS.tsv. Initialize a new project with init_experiment.sh.")
@@ -210,7 +156,7 @@ def main() -> int:
 
     outputs = ["HYPOTHESIS_TREE.json", "CANONICAL_STORYLINE.md"]
     if args.upgrade_tsv and not is_v2_tsv:
-        outputs.extend(["EXPERIMENTS.tsv", "EXPERIMENTS.v1.bak.tsv", "EXPERIMENTS.tsv.v2tmp"])
+        outputs.extend(["EXPERIMENTS.tsv", "EXPERIMENTS.v1.bak.tsv"])
     wanted = {g.strip().lower() for g in args.enable_gates.split(",") if g.strip()}
     unknown = wanted - {"eval_lock", "ablation", "peer_review", "review", "integrity_audit", "audit"}
     if unknown:
@@ -219,15 +165,22 @@ def main() -> int:
         outputs.append("RESEARCH_GOAL.json")
         if not project_path(proj_dir / "RESEARCH_GOAL.json").is_file():
             p.error("--enable-gates needs an existing RESEARCH_GOAL.json")
+    if args.lock_files:
+        outputs.append("EVAL_PROTOCOL.lock.json")
+        for raw in args.lock_files:
+            if not project_path(proj_dir / Path(raw).expanduser()).is_file():
+                p.error(f"Cannot lock missing file: {raw}")
     for name in outputs:
         project_path(proj_dir / name, write=True)
+        if (proj_dir / name).is_symlink():
+            p.error(f"Expected a regular migration target: {name}")
 
     # 1. Generate HYPOTHESIS_TREE.json if absent
     tree_path = proj_dir / "HYPOTHESIS_TREE.json"
     if not tree_path.is_file():
         tree_obj = build_tree_from_history(proj_dir.name, rows)
-        tree_path.write_text(json.dumps(tree_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"  [CREATED] {tree_path} (imported {len(tree_obj['evolved_pool'])} recent lineage nodes)")
+        save(tree_path, tree_obj)
+        print(f"  [CREATED] {tree_path} (imported {len(tree_obj['history'])} historical rows)")
     else:
         print(f"  [KEEP]    {tree_path} already exists")
 
@@ -235,7 +188,7 @@ def main() -> int:
     story_path = proj_dir / "CANONICAL_STORYLINE.md"
     if not story_path.is_file() or args.overwrite_storyline:
         story_md = build_storyline_seed_markdown(proj_dir.name, rows)
-        story_path.write_text(story_md, encoding="utf-8")
+        atomic(story_path, story_md)
         print(f"  [CREATED] {story_path} (tail-phase convergence & attribution scaffold)")
     else:
         print(f"  [KEEP]    {story_path} already exists")
@@ -243,7 +196,7 @@ def main() -> int:
     # 3. Optional 10-col -> 13-col TSV schema upgrade (only when explicitly requested)
     if args.upgrade_tsv and tsv_path.is_file() and not is_v2_tsv:
         bak_path = proj_dir / "EXPERIMENTS.v1.bak.tsv"
-        shutil.copy2(tsv_path, bak_path)
+        atomic(bak_path, tsv_path.read_bytes().decode("utf-8"))
         out_lines = ["\t".join(HEADER_V2)]
         for r in rows:
             tier = infer_tier_from_v1_row(r)
@@ -264,9 +217,7 @@ def main() -> int:
                 clean_cell(r.get("notes")),
             ]
             out_lines.append("\t".join(v2_row))
-        tmp_tsv = proj_dir / "EXPERIMENTS.tsv.v2tmp"
-        tmp_tsv.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-        tmp_tsv.replace(tsv_path)
+        atomic(tsv_path, "\n".join(out_lines) + "\n")
         print(f"  [UPGRADED] {tsv_path} -> 13-col v2 schema (backup saved at {bak_path})")
 
     # 4. Optional evaluation protocol lock
@@ -306,8 +257,9 @@ def main() -> int:
             gates["require_peer_review"] = True
         if "integrity_audit" in wanted or "audit" in wanted:
             gates["require_integrity_audit"] = True
-        goal_cfg["schema_version"] = "2.0"
-        goal_path.write_text(json.dumps(goal_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if not str(goal_cfg.get("schema_version", "")).startswith(("2.", "3.")):
+            goal_cfg["schema_version"] = "2.0"
+        save(goal_path, goal_cfg)
         print(f"  [UPDATED] {goal_path} enabled v2 quality_gates={gates}")
 
     print("=== v2.0 Migration Complete ===")

@@ -581,6 +581,7 @@ def test_hooks_and_project_lifecycle(
     goal_path = exp_dir / "RESEARCH_GOAL.json"
     goal_cfg = json.loads(goal_path.read_text(encoding="utf-8"))
     goal_cfg["active"] = True
+    goal_cfg["codex_collaboration"] = False
     goal_cfg["min_experiments"] = 1
     goal_path.write_text(json.dumps(goal_cfg, indent=2), encoding="utf-8")
 
@@ -635,14 +636,6 @@ def test_workflow_outputs(project: Path) -> None:
         return await asyncio.gather(*(fn(item) for item in items))
 
     async def agent(prompt, *, schema, role):
-        if "Limitation" in role:
-            return {"limitations": [], "seeds": [
-                {"id": "low", "novelty_score": 4}, {"id": "high", "novelty_score": 9},
-            ]}
-        if "Trace Evolver" in role:
-            return {"id": "evolved", "parent_ids": []}
-        if "Subset Planner" in role:
-            return {"candidate_id": role.split("(")[1].rstrip(")")}
         if role == "Astra Attribution Critic":
             return {"candidate_exp_id": "exp01_win", "verdict": "clean"}
         if role == "Area Chair Meta-Reviewer":
@@ -660,14 +653,19 @@ def test_workflow_outputs(project: Path) -> None:
             "phase": lambda _: None, "log": lambda _: None, "print": output.append,
             "agent": agent, "parallel": parallel,
         }
-        with patch.object(sys, "path", sys.path.copy()):
-            asyncio.run(eval(script, scope))
+        with patch.object(sys, "path", sys.path.copy()), patch.dict(os.environ, AUTO_RESEARCH_HOME=str(HUB)):
+            pending = eval(script, scope)
+            if asyncio.iscoroutine(pending):
+                asyncio.run(pending)
         return json.loads(output[-1])
 
-    wave = run_workflow("evolutionary_discovery_wave")
-    check([plan["candidate_id"] for plan in wave["wave_plans"]] == ["evolved", "high"],
-          "Discovery workflow persists and pairs evolved and highest-novelty candidates")
-    check(run_workflow("evolutionary_discovery_wave") == wave, "Retrying a wave reuses queued candidates")
+    # Both v3 workflow wrappers use the same scheduler as the CLI. Never dispatch from a self-check.
+    expected = json.loads(subprocess.check_output(
+        [PYTHON_BIN, str(HUB / "scripts/hypothesis_ctl.py"), "next-wave", "--project-dir", str(project)],
+        text=True,
+    ))
+    for name in ("evolutionary_discovery_wave", "dual_hypothesis_tournament"):
+        check(run_workflow(name, generate=False) == expected, f"{name} matches the scheduler preview")
     for name, filename in (("ablation_attribution_critic", "ablation_attribution_report.json"),
                            ("peer_review_rebuttal_loop", "peer_review_report.json")):
         result = run_workflow(name)
@@ -691,7 +689,7 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
         outside = mock_ws.parent / "other_labmate_dir"
         unsafe = mock_ws / "external_link"
         unsafe.symlink_to(outside, target_is_directory=True)
-        for script, subcmd in ((hyp_py, ["init"]), (lock_py, ["lock"]), (audit_py, []),
+        for script, subcmd in ((hyp_py, ["next-wave"]), (lock_py, ["lock"]), (audit_py, []),
                                (mig_py, []), (LOG_PY, ["--summary"])):
             blocked = subprocess.run([PYTHON_BIN, str(script), *subcmd, "--project-dir", str(unsafe)],
                                      capture_output=True, text=True)
@@ -731,23 +729,20 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
         )
         check(g_rm.get("decision") == "deny", "PreToolUse blocks shell mutation of locked evaluation script (CoE I2)")
 
-        # 2. Dual-pool hypothesis tree & max_engineer_rounds=2 auto-prune
-        subprocess.run([PYTHON_BIN, str(hyp_py), "add-seed", "--project-dir", str(p_v2), "--id", "seed_low", "--title", "Low", "--hypothesis", "H low", "--novelty", "6.0"], check=True, capture_output=True)
-        subprocess.run([PYTHON_BIN, str(hyp_py), "add-seed", "--project-dir", str(p_v2), "--id", "seed_top", "--title", "Top", "--hypothesis", "H top", "--novelty", "9.4"], check=True, capture_output=True)
-        subprocess.run([PYTHON_BIN, str(hyp_py), "add-evolved", "--project-dir", str(p_v2), "--id", "evol_01", "--round", "1", "--title", "Ev1", "--hypothesis", "H ev", "--rationale", "Fix variance"], check=True, capture_output=True)
-        nw = json.loads(subprocess.check_output([PYTHON_BIN, str(hyp_py), "next-wave", "--project-dir", str(p_v2)], text=True))
-        picked_ids = [c["id"] for c in nw["candidates"]]
-        check(picked_ids == ["evol_01", "seed_top"], "hypothesis_ctl.py schedules balanced 1-evolved + top-novelty-seed wave", ",".join(picked_ids))
-
-        for _ in range(3):
-            subprocess.run(
-                [PYTHON_BIN, str(hyp_py), "verdict", "--project-dir", str(p_v2), "--id", "seed_low", "--verdict", "engineer", "--feedback", "tune lr"],
-                check=True,
-                capture_output=True,
-            )
-        tree_after = json.loads((p_v2 / "HYPOTHESIS_TREE.json").read_text(encoding="utf-8"))
-        low_item = next(x for x in tree_after["seed_pool"] if x["id"] == "seed_low")
-        check(low_item["status"] == "bad", "hypothesis_ctl.py auto-prunes candidate exceeding max_engineer_rounds=2")
+        # Both the direct CLI and dynamic workflows must honor the active goal and budget.
+        cmd = [PYTHON_BIN, str(hyp_py), "next-wave", "--project-dir", str(p_v2)]
+        preview = json.loads(subprocess.check_output(cmd, text=True))
+        check(preview["action"] == "closed" and not preview["candidates"], "No wave on inactive goals")
+        tree = p_v2 / "HYPOTHESIS_TREE.json"
+        goal = p_v2 / "RESEARCH_GOAL.json"
+        old_tree, old_goal = tree.read_text(), goal.read_text()
+        tree.write_text(json.dumps(dict(json.loads(old_tree), max_evolution_rounds=0)))
+        goal.write_text(json.dumps(dict(json.loads(old_goal), active=True, codex_collaboration=False)))
+        exhausted = json.loads(subprocess.check_output(cmd, text=True))
+        check(exhausted["action"] == "stop" and exhausted["budget"]["rounds"] == 0,
+              "Zero exploration budget prevents new designs")
+        tree.write_text(old_tree)
+        goal.write_text(old_goal)
 
         # 3. 4-Pillar CoE Integrity Audit & Quality-Gated Stop Hook
         subprocess.run([PYTHON_BIN, str(LOG_PY), "--project-dir", str(p_v2), "--exp-id", "exp00_base", "--tier", "baseline_full", "--hypothesis", "Base", "--metric", "f1=0.80", "--decision", "baseline"], check=True, capture_output=True)
@@ -756,6 +751,7 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
         goal_p2 = p_v2 / "RESEARCH_GOAL.json"
         g2 = json.loads(goal_p2.read_text(encoding="utf-8"))
         g2["active"] = True
+        g2["codex_collaboration"] = False
         g2["completed"] = True  # Premature completion attempt while CoE audit hasn't passed!
         g2["min_experiments"] = 1
         g2["quality_gates"]["require_integrity_audit"] = True
@@ -790,7 +786,6 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
         check(s_verified.get("decision") == "stop", "Stop hook allows completion once 4-pillar CoE Integrity Audit passes")
 
         # Exercise all quality gates together using persisted workflow reports.
-        (p_v2 / "HYPOTHESIS_TREE.json").rename(p_v2 / "cli_tree.json")
         test_workflow_outputs(p_v2)
         g2["quality_gates"].update(require_eval_lock_verify=True, require_ablation_attribution=True,
                                    require_peer_review=True, min_review_score=8.0)
@@ -848,6 +843,8 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str], mo
         check(
             r_mig_live.returncode == 0
             and (p_v1 / "CANONICAL_STORYLINE.md").is_file()
+            and len(json.loads((p_v1 / "HYPOTHESIS_TREE.json").read_text())["history"]) == 2
+            and json.loads((p_v1 / "HYPOTHESIS_TREE.json").read_text())["epochs"] == {}
             and (p_v1 / "RESEARCH_GOAL.json").read_bytes() == legacy_goal
             and (p_v1 / "EXPERIMENTS.tsv").read_bytes() == old_ledger
             and len((p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").splitlines()[0].split("\t")) == 10,
