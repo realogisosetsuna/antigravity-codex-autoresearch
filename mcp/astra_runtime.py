@@ -341,6 +341,17 @@ def worker(folder):
     finally:
         state.update(finished=now(), heartbeat=now())
         save(folder / "state.json", state)
+        if state.get("research_role")=="analysis" and state["state"]=="SUCCEEDED":
+            # A newer batch can arrive while the only project analysis is running.
+            # The same project lock and batch digest prevent self-replay.
+            try:
+                from research_cycle import scope, notify
+                p=Path(state["project"])
+                g=read(p/GOAL,{})
+                if version(g)==state["goal_revision"] and scope(p,g)!=state["batch_key"]:
+                    notify(p)
+            except (ImportError,ValueError,OSError):
+                pass
         if cfg.get("tmpdir"):
             shutil.rmtree(cfg["tmpdir"], ignore_errors=True)
 

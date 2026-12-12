@@ -13,7 +13,7 @@ The four task tools in the `astra` (`auto-research_astra`) MCP server invoke **G
 
 ## 1. Escalation Policy & Effort Right-Sizing
 
-Handle routine file edits, data inspection, glue scripts, and cluster scheduling yourself. Call Astra at high-leverage inflection points:
+Use astra_cycle on every result batch, goal handoff or proposed wave. Submit if missing. Read the result before recording a decision. Preserve the scheduled queue. Delegate bounded implementation and tests to Codex. Carbon owns status checks, validation of advice, merges and scheduling. Do not wait for a stall before involving Astra.
 1. **0-to-1 Core Module Implementation (`astra_code`)**: Custom losses, samplers, model architectures, complex feature pipelines, or distributed evaluation logic (`ultra`).
 2. **Stuck >= 2 Iterations (`astra_consult` -> `astra_resume`)**: Non-converging loss, NaN/OOM mysteries, metric regressions, or paper/architecture synthesis. Summarize evidence in `BLOCKERS.md` first and point Astra at exact files and line ranges rather than asking open-ended repo-wide scans.
 3. **Pre-Flight Audit Before GPU Runs (`astra_review`)**: Mandatory independent check for train/val/test leakage, metric bugs, shape/broadcasting traps, cross-node path mismatches, and `CUDA_VISIBLE_DEVICES` safety before multi-hour or cross-node GPU runs.

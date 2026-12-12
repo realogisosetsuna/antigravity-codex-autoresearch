@@ -2,12 +2,12 @@
 name: auto-research
 description: >-
   End-to-end runbook for initializing, migrating, and running long-horizon autonomous research projects
-  (Auto Research v2.0, ScientistTwo-enhanced) with Gemini 4 Carbon, GPT-6.3-Astra (ultra), two-fidelity
-  dual-pool discovery, Occam's-razor attribution ablations, simulated peer-review rebuttal loops, 4-pillar
+  (Auto Research v3.2, ScientistTwo-enhanced) with Gemini 4 Carbon, GPT-6.3-Astra (ultra), two-fidelity
+  bounded design, paired control attribution, evidence-bound reviews, 4-pillar
   CoE integrity audits, and cross-node GPU scheduling. Activate when starting, resuming, migrating, or converging experiments.
 ---
 
-# Auto Research v2.0 Runbook (Carbon × Astra Ultra, ScientistTwo-Enhanced)
+# Auto Research v3.2 Runbook (Carbon × Astra Ultra, ScientistTwo-Enhanced)
 
 Locate the Auto Research hub via `$AUTO_RESEARCH_HOME` (or `~/auto_research`, or two levels above this plugin directory).
 - For multi-node GPU scheduling, standby GPU reserve SOP, and storage routing, read [cluster_gpu_storage.md](./references/cluster_gpu_storage.md).
@@ -29,19 +29,9 @@ Locate the Auto Research hub via `$AUTO_RESEARCH_HOME` (or `~/auto_research`, or
      --subset-cmd "..." --full-cmd "..."
    ```
 
-### B. Seamless Live Migration of an In-Flight / Finishing v1 Project
-For an already-running v1 project (with 10-column `EXPERIMENTS.tsv`), **never clobber active files mid-run**:
-```bash
-# 1. Read-only inspection of historical tiers (baseline / subset / full / ablation)
-python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/migrate_project_v2.py" \
-  --project-dir <project_dir> --dry-run
+### B. Migrating a project at an idle writer boundary
 
-# 2. Non-destructive convergence scaffold (keeps 10-col EXPERIMENTS.tsv & active RESEARCH_GOAL.json intact,
-#    creates HYPOTHESIS_TREE.json + CANONICAL_STORYLINE.md pre-populated from historical trials)
-python3 "${AUTO_RESEARCH_HOME:-$HOME/auto_research}/scripts/migrate_project_v2.py" \
-  --project-dir <project_dir>
-```
-(`log_experiment.py` and `stop_goal_gate.py` natively support BOTH 10-column v1 and 13-column v2 schemas.)
+Run scripts/migrate_v3.py --project-dir PROJECT for a preview. Read the expected changes. Add --apply TOKEN with the same options for an authorized migration. Keep the original conversation and jobs. The import rehearses restoration in private storage and never treats historical keeps as new wins. After an approved queue finishes, record the conclusion in its evidence reports. Use hypothesis_ctl.py finish-queue with a current token and data containing outstanding=0 and reason. Do not clear a pending queue to generate experiments.
 
 ## 2. Evidence-driven discovery
 

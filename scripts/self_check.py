@@ -178,12 +178,12 @@ def test_mcp_protocol_and_ultra_default(mock_cfg_env: dict[str, str], mock_raw_d
     tools = by_id[2]["result"]["tools"]
     tool_names = [t["name"] for t in tools]
     check(
-        tool_names == ["astra_consult", "astra_code", "astra_resume", "astra_review", "astra_wait"],
-        "MCP tools/list exposes all 5 Astra tools (including astra_wait)",
+        tool_names == ["astra_consult", "astra_code", "astra_resume", "astra_review", "astra_wait", "astra_cycle"],
+        "MCP tools/list exposes all 6 Astra tools (including astra_wait)",
         ",".join(tool_names),
     )
     for t in tools:
-        if t["name"] == "astra_wait":
+        if t["name"] in ("astra_wait","astra_cycle"):
             continue
         props=t["inputSchema"]["properties"]
         check(set(props["context_profile"]["enum"]) == {"auto","inherit","standard","extended"}
@@ -372,7 +372,7 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str]) ->
     lock_py = HUB / "scripts" / "lock_eval_protocol.py"
     hyp_py = HUB / "scripts" / "hypothesis_ctl.py"
     audit_py = HUB / "scripts" / "integrity_audit.py"
-    mig_py = HUB / "scripts" / "migrate_project_v2.py"
+    mig_py = HUB / "scripts" / "migrate_v3.py"
 
     for wf in ("dual_hypothesis_tournament.py", "evolutionary_discovery_wave.py", "ablation_attribution_critic.py", "peer_review_rebuttal_loop.py"):
         wf_path = HUB / "workflows" / wf
@@ -458,34 +458,19 @@ def test_v2_scientist_two_and_live_v1_migration(mock_cfg_env: dict[str, str]) ->
         s_verified = run_json_hook(STOP_HOOK, {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "cwd": str(p_v2)})
         check(s_verified.get("decision") == "stop", "Stop hook allows completion once 4-pillar CoE Integrity Audit passes")
 
-        # --- Part B: Zero-Disruption Live v1 Project Backward Compatibility & Migration ---
-        p_v1 = Path(tmp) / "live_v1_proj"
-        p_v1.mkdir(parents=True)
-        v1_hdr = "timestamp\texp_id\tgit_sha\tactor\thypothesis\tconfig_summary\tprimary_metric\tguardrail_metrics\tdecision\tnotes\n"
-        v1_row = "2026-12-01T10:00:00\texp01_base\tabc1234\tcarbon\tBaseline probe\tcfg\twer=4.2%\tsim=0.72\tbaseline\tInitial\n"
-        (p_v1 / "EXPERIMENTS.tsv").write_text(v1_hdr + v1_row, encoding="utf-8")
-        subprocess.run(
-            [PYTHON_BIN, str(LOG_PY), "--project-dir", str(p_v1), "--exp-id", "exp02_loo_ablation", "--tier", "ablation", "--hypothesis", "LOO test", "--metric", "wer=3.8%", "--decision", "keep"],
-            check=True,
-            capture_output=True,
-        )
-        v1_lines = (p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").strip().splitlines()
-        check(all(len(ln.split("\t")) == 10 for ln in v1_lines), "log_experiment.py preserves exact 10-column schema on live v1 EXPERIMENTS.tsv")
-
-        r_mig_live = subprocess.run([PYTHON_BIN, str(mig_py), "--project-dir", str(p_v1)], capture_output=True, text=True)
-        check(
-            r_mig_live.returncode == 0
-            and (p_v1 / "CANONICAL_STORYLINE.md").is_file()
-            and len((p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").splitlines()[0].split("\t")) == 10,
-            "migrate_project_v2.py creates v2 convergence scaffolds without mutating live 10-col EXPERIMENTS.tsv",
-        )
-
-        r_mig_upg = subprocess.run([PYTHON_BIN, str(mig_py), "--project-dir", str(p_v1), "--upgrade-tsv"], capture_output=True, text=True)
-        upg_lines = (p_v1 / "EXPERIMENTS.tsv").read_text(encoding="utf-8").strip().splitlines()
-        check(
-            r_mig_upg.returncode == 0 and (p_v1 / "EXPERIMENTS.v1.bak.tsv").is_file() and all(len(ln.split("\t")) == 13 for ln in upg_lines),
-            "migrate_project_v2.py --upgrade-tsv losslessly upgrades 10-col TSV to 13-col v2 with backup",
-        )
+        # Legacy data is imported once. There is no legacy scheduling or write path.
+        p_v1=Path(tmp)/"import"
+        p_v1.mkdir()
+        ledger=p_v1/"EXPERIMENTS.tsv"
+        original="timestamp\texp_id\tgit_sha\tactor\thypothesis\tconfig_summary\tprimary_metric\tguardrail_metrics\tdecision\tnotes\n2026-01-01\te01\t123\tcarbon\th\tcfg\tm=1\tok\tkeep\tnotes\n"
+        ledger.write_text(original)
+        (p_v1/"RESEARCH_GOAL.json").write_text(json.dumps({"active":True,"completed":True}))
+        cmd=[PYTHON_BIN,str(mig_py),"--project-dir",str(p_v1)]
+        preview=json.loads(subprocess.check_output(cmd))
+        check(ledger.read_text()==original,"Migration preview leaves old project intact")
+        report=json.loads(subprocess.check_output(cmd+["--apply",preview["token"]]))
+        check(report["restored_copy_verified"] and (Path(report["backup"])/ledger.name).read_text()==original,"Rehearsed backup restores old bytes")
+        check(len(ledger.read_text().splitlines()[1].split("\t"))==13,"Imported 13-column ledger")
 
 
 def main() -> int:

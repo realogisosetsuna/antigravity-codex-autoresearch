@@ -216,7 +216,7 @@ def inspect(p, t, e, g):
 
     if not g.get("active") or g.get("completed") or g.get("paused"):
         return action("closed")
-    if g.get("approved_queue"):
+    if g.get("approved_queue") and not e.get("queue_conclusion"):
         return action("harvest", queue=g["approved_queue"])
     pending = [
         c
@@ -419,6 +419,24 @@ def control(project, op="next-wave", token=None, data=None):
         elif op == "verdict":
             require(action == "wait", "no pending test")
             record(p, e, view["budget"], data)
+        elif op == "finish-queue":
+            require(
+                action == "harvest"
+                and data["reason"].strip()
+                and data["outstanding"] == 0,
+                "resolve the queue before discovery",
+            )
+            require(astra.resolved(p, g), "read the current Astra decision first")
+            reports = g.get("evidence_files", [])
+            require(
+                reports and all(fingerprint(p / k) for k in reports),
+                "record a conclusion in the approved reports",
+            )
+            e["queue_conclusion"] = dict(
+                reason=data["reason"],
+                at=now(),
+                reports={k: fingerprint(p / k) for k in reports},
+            )
         elif op == "close":
             require(
                 action not in ("wait", "closed", "harvest") and data["reason"].strip(),
@@ -451,7 +469,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "op",
-        choices=("next-wave", "generate", "collect", "reserve", "verdict", "close"),
+        choices=(
+            "next-wave",
+            "generate",
+            "collect",
+            "reserve",
+            "verdict",
+            "finish-queue",
+            "close",
+        ),
     )
     parser.add_argument("--project-dir", type=Path, required=True)
     parser.add_argument("--token")

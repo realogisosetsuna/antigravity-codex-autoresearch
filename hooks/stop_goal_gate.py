@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity Stop hook gatekeeper for autonomous Auto Research runs (v1 + v2 CoE Quality Gates).
-
-Backward Compatibility Guarantee:
-- Existing v1 `RESEARCH_GOAL.json` projects (without `quality_gates` or `min_full_good_experiments`)
-  behave 100% identically to v1: once `completed: true` is set, the hook allows stopping cleanly.
-- When optional v2 ScientistTwo quality gates ARE enabled in `RESEARCH_GOAL.json` (`quality_gates`),
-  the hook verifies that evaluation locks, attribution ablations, peer-review scores, and 4-pillar
-  CoE integrity audits genuinely pass on disk—even if the agent attempted to set `completed: true` early!
-"""
+"""Owner-scoped single-policy research completion and handoff gate."""
 
 from __future__ import annotations
 
@@ -18,15 +10,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-HUB_ROOT = Path(os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]).resolve()
+HUB_ROOT = Path(
+    os.environ.get("AUTO_RESEARCH_HOME") or Path(__file__).resolve().parents[1]
+).resolve()
 sys.path.insert(0, str(HUB_ROOT / "scripts"))
-from research_state import mode, issues, ledger_info, read, AUDIT, snapshot
-from lock_eval_protocol import LOCK_FILENAME, verify_lock_data  # noqa: E402
-from log_experiment import infer_tier_from_v1_row, parse_ledger  # noqa: E402
+from research_state import read, snapshot
 
 USER_HOME = Path.home().resolve()
 PROJECTS_DIR = HUB_ROOT / "projects"
 from research_state import private_root
+
 LOG_FILE = private_root() / "logs" / "hooks.log"
 
 
@@ -34,14 +27,18 @@ def log_event(decision: str, reason: str) -> None:
     try:
         LOG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         ts = dt.datetime.now().isoformat(timespec="seconds")
-        fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fd = os.open(
+            LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+        )
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"{ts}\tStop\t{decision}\t{reason}\n")
     except Exception:
         pass
 
 
-def find_goal_file(cwd: Path, workspace_paths: list[str], conversation_id: str) -> Path | None:
+def find_goal_file(
+    cwd: Path, workspace_paths: list[str], conversation_id: str
+) -> Path | None:
     stop_roots = {Path(p).resolve(strict=False) for p in workspace_paths if p}
     stop_roots.add(USER_HOME)
 
@@ -77,119 +74,39 @@ def find_goal_file(cwd: Path, workspace_paths: list[str], conversation_id: str) 
     return None
 
 
-def check_v2_quality_gates(proj_dir: Path, cfg: dict[str, Any]) -> list[str]:
-    gates = cfg.get("quality_gates") or {}
-    unmet: list[str] = []
-
-    min_full_good = int(cfg.get("min_full_good_experiments") or 0)
-    if min_full_good > 0:
-        hdr, rows = parse_ledger(proj_dir / "EXPERIMENTS.tsv")
-        full_good = [
-            r for r in rows
-            if (r.get("tier") or infer_tier_from_v1_row(r)) == "full" and r.get("decision") in ("keep", "good")
-        ]
-        if len(full_good) < min_full_good:
-            unmet.append(f"logged {len(full_good)}/{min_full_good} required full-benchmark `keep/good` winners")
-
-    if gates.get("require_eval_lock_verify", False):
-        lp = proj_dir / LOCK_FILENAME
-        if not lp.is_file():
-            unmet.append(f"`{LOCK_FILENAME}` is required (`require_eval_lock_verify=true`) but missing")
-        else:
-            ok, issues = verify_lock_data(proj_dir, json.loads(lp.read_text(encoding="utf-8")))
-            if not ok:
-                unmet.append(f"evaluation protocol lock failed verification ({issues[0]})")
-
-    if gates.get("require_ablation_attribution") or gates.get("require_peer_review"):
-        from review_evidence import check
-        unmet.extend(check(proj_dir, cfg))
-
-    if gates.get("require_integrity_audit", False):
-        ia_rep = proj_dir / "runs" / "integrity_audit_report.json"
-        if not ia_rep.is_file():
-            unmet.append("missing `runs/integrity_audit_report.json` (run `scripts/integrity_audit.py --online`)")
-        else:
-            ia_data = json.loads(ia_rep.read_text(encoding="utf-8"))
-            if not ia_data.get("passed", False):
-                unmet.append("4-pillar CoE Integrity Audit (`runs/integrity_audit_report.json`) has `passed=false`")
-
-    return unmet
-
-
-def legacy_evaluate(goal_path: Path) -> str | None:
-    cfg = json.loads(goal_path.read_text(encoding="utf-8"))
-    if not cfg.get("active", False):
-        return None
-
-    proj_dir = goal_path.parent
-    v2_unmet = check_v2_quality_gates(proj_dir, cfg)
-
-    # If `completed: true` is set AND all enabled v2 quality gates (if any) are satisfied, allow stop!
-    if cfg.get("completed", False) and not v2_unmet:
-        return None
-
-    unmet: list[str] = []
-    min_exps = int(cfg.get("min_experiments") or 0)
-    if min_exps > 0:
-        _, rows = parse_ledger(proj_dir / "EXPERIMENTS.tsv")
-        done_exps = len(rows)
-        if done_exps < min_exps:
-            unmet.append(f"`EXPERIMENTS.tsv` logged {done_exps}/{min_exps} required experiments")
-
-    for rel in cfg.get("required_files") or []:
-        fp = proj_dir / str(rel)
-        if not fp.exists() or (fp.is_file() and fp.stat().st_size == 0):
-            unmet.append(f"required deliverable `{rel}` is missing or empty")
-
-    unmet.extend(v2_unmet)
-    objective = str(cfg.get("objective") or "See RESEARCH_PLAN.md").strip()
-
-    if unmet:
-        details = "; ".join(unmet)
-        return (
-            f"[Auto-Research Goal Gate] Active research goal in `{goal_path}` is not yet satisfied ({details}). "
-            f"Objective: {objective}. Continue the scientific loop (Subset -> Full-Set -> Ablation Attribution -> "
-            f"Peer-Review Rebuttal / CoE Integrity Audit as configured). Once all criteria genuinely pass, set "
-            f"`\"completed\": true` in `{goal_path}`."
-        )
-
-    return (
-        f"[Auto-Research Goal Gate] `{goal_path}` still has `\"active\": true` and `\"completed\": false` "
-        f"(Objective: {objective}). Verify that all acceptance criteria in `RESEARCH_PLAN.md` and `{goal_path}` "
-        f"are genuinely satisfied; if more experiments are needed, run them now, otherwise set `\"completed\": true` "
-        f"in `{goal_path}` and present the final summary."
-    )
-
-
 def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
-    project = goal_path.parent
-    cfg = read(goal_path)
-    selected = mode(project, cfg)
-    legacy = legacy_evaluate(goal_path)
-    if selected == "legacy":
-        return legacy
-    bound = cfg.get("conversation_id")
-    mismatch = bool(bound and bound != conversation_id)
-    if selected == "shadow":
-        try:
-            snapshot(project, legacy, record=True)
-        except Exception as exc:
-            log_event("shadow_error", type(exc).__name__)
-        return legacy
-    if mismatch:
-        log_event("not_owner", "No automatic handoff between conversations")
+    p = goal_path.parent
+    g = read(goal_path)
+    if not g.get("active") or g.get("paused"):
         return None
-    if not cfg.get("active"):
+    if g.get("conversation_id") and g["conversation_id"] != conversation_id:
+        log_event("not_owner", "No handoff between conversations")
         return None
+    status = snapshot(p, record=True)
+    if g.get("completed"):
+        if status["candidate_ready"]:
+            return None
+        return (
+            "[Auto Research] Sign-off blocked. Reopen only to reconcile evidence and the current "
+            "decision. No automatic retraining or blind evaluation. "
+            + ", ".join(status["concerns"])
+        )
     from research_cycle import notify
-    notice = notify(project)
-    if notice:
-        return notice
-    missing = issues(project, cfg, ledger_info(project), read(project / AUDIT, {}))
-    if missing:
-        return ("[Auto-Research] Pending verification. Reconcile the current goal and evidence before "
-                "sign-off. Do not automatically repeat training or blind evaluation. " + ", ".join(missing))
-    return legacy
+    from hypothesis_ctl import control
+
+    notice = notify(p)
+    action = (
+        control(p)["action"] if (p / "HYPOTHESIS_TREE.json").exists() else "inspect"
+    )
+    if action == "harvest":
+        instructions = "Harvest only approved jobs. Preserve wakeups. Before finish-queue record outstanding=0, a conclusion and the Astra decision. Never open sealed data."
+    elif action in ("wait", "collect"):
+        instructions = "Resolve pending results first. Preserve background work. Do not duplicate dispatch."
+    elif action == "stop":
+        instructions = "Stop discovery. Write a bounded conclusion or negative result. No new experiments."
+    else:
+        instructions = "Use hypothesis_ctl.py next-wave. Follow the scheduler and current constraints."
+    return f"[Auto Research v3] {g.get('current_phase') or g.get('objective')} / {action}. {instructions} {notice}"
 
 
 def main() -> int:
@@ -217,14 +134,27 @@ def main() -> int:
         reason = evaluate_goal(goal_file, conv_id)
         if reason:
             log_event("continue", reason)
-            sys.stdout.write(json.dumps({"decision": "continue", "reason": reason}, ensure_ascii=False) + "\n")
+            sys.stdout.write(
+                json.dumps(
+                    {"decision": "continue", "reason": reason}, ensure_ascii=False
+                )
+                + "\n"
+            )
         else:
             sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
         sys.stdout.flush()
         return 0
     except Exception as exc:
-        log_event("error_stop", str(exc))
-        sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
+        log_event("error_check", type(exc).__name__)
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "decision": "continue",
+                    "reason": "Evidence verification failed. Inspect project_doctor. No training or sign-off.",
+                }
+            )
+            + "\n"
+        )
         sys.stdout.flush()
         return 0
 

@@ -149,14 +149,17 @@ def reusable(p, r, entry, prompt):
     past = bridge.windows.previous(str(p), p, thread)
     if past.get("model") != MODEL or not past.get("history_tokens"):
         return None
-    plan = bridge.windows.decide(
-        {"context_budget": {"requires_joint_context": True, "tool_tokens": 0}},
-        MODEL,
-        prompt,
-        p,
-        str(p),
-        thread,
-    )
+    try:
+        plan = bridge.windows.decide(
+            {"context_budget": {"requires_joint_context": True, "tool_tokens": 0}},
+            MODEL,
+            prompt,
+            p,
+            str(p),
+            thread,
+        )
+    except ValueError:
+        return None
     if (
         plan.get("expected_effective")
         and plan["estimated_tokens"] < 0.70 * plan["expected_effective"]
@@ -196,7 +199,7 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
                 same
                 and job_id == last["job_id"]
                 and status == "SUCCEEDED"
-                and last.get("decision") in (None,"defer")
+                and last.get("decision") in (None, "defer")
                 and ack in CHOICES
                 and reason.strip()
             ):
@@ -205,6 +208,10 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
                 )
             if scope(p, read(p / GOAL)) != key:
                 raise ValueError("evidence changed")
+            if last.get("decision"):
+                last.setdefault("previous_decisions", []).append(
+                    {k: last[k] for k in ("decision", "reason", "at")}
+                )
             last.update(decision=ack, reason=reason, at=now())
             save(file, history)
             snapshot(
@@ -254,6 +261,19 @@ def cycle(project, *, submit=False, ack=None, reason="", job_id=None, retry=Fals
         return dict(status="pending", job_id=entry["job_id"])
 
 
+def resolved(p, g):
+    history = read(state_dir(p) / "collaboration.json", [])
+    if not history:
+        return False
+    entry = history[-1]
+    return bool(
+        entry.get("key") == scope(p, g)
+        and entry.get("decision") in ("accept", "adapt", "reject")
+        and entry.get("reason")
+        and receipt(p, entry)["state"] == "SUCCEEDED"
+    )
+
+
 def notify(p):
     try:
         if not read(p / GOAL, {}).get("codex_collaboration"):
@@ -270,11 +290,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-dir", type=Path, required=True)
     parser.add_argument("--submit", action="store_true")
+    parser.add_argument("--event", action="store_true")
     parser.add_argument("--retry", action="store_true")
     parser.add_argument("--ack", choices=CHOICES)
     parser.add_argument("--reason", default="")
     parser.add_argument("--job-id")
     a = parser.parse_args()
+    if a.event:
+        notify(a.project_dir.resolve())
+        raise SystemExit(0)
     print(
         json.dumps(
             cycle(

@@ -1,6 +1,6 @@
-# Antigravity × Codex Auto Research Hub (`v3.1` — ScientistTwo-Enhanced)
+# Antigravity × Codex Auto Research Hub (`v3.2` — ScientistTwo-Enhanced)
 
-一套面向多节点 Linux GPU 集群与单机科研环境的 **双 CLI 异构智能体长程自治科研框架（Auto Research v3.1）**：由 **Google Antigravity CLI (`agy` / Gemini 4 Carbon)** 担任长视野主控编排与科学实验管理，通过零依赖多线程 **Stdio MCP (`timeoutSeconds: 3600`)** 无缝调度 **OpenAI Codex CLI (`codex` / GPT-6.3-Astra `ultra`)** 担任核心算法实现、归因消融审判、跨家族对抗审稿与疑难破局专家；同时深度融合 **ScientistTwo** 的双保真双池探索漏斗、奥卡姆剃刀归因剪枝、实验驱动型 Rebuttal 闭环与四维 CoE 完整性审计。
+Carbon 维护主工作树、既定实验队列与资源调度。每批新结果交给 GPT-6.3-Astra Ultra 独立分析，Codex 同时承担候选设计、独立评审和受限实现。调度器统一核对实验预算、待收结果和停止条件。
 
 ---
 
@@ -63,9 +63,9 @@ python3 scripts/context_report.py --project-dir "$PROJECT" --profile auto --join
 - 可选 `--min-free-gb 50` 指定工作盘余量，重复 `--expect metrics.json` 列出必须新写入的非空文件。用 `check-job --node <node> --pid <pid> --job-id <job_id>` 核对回执。检查输出中 RUNNING 为运行中，SUCCEEDED 为命令与文件检查通过，FAILED 为命令失败，UNCONFIRMED 需复核进度或产物，LOST 需人工确认进程身份。旧 PID 仅查询存活，科学结论另行审计。
 - 节点作业记录写入用户目录下的 `.local/state/auto-research/cluster`。新建日志文件仅当前用户可读写。保留旧版日志原有权限，未自动迁移。运行状态可能包含研究数据，请勿公开。
 
-## v2.1 兼容升级
+## v3.2 存量切换与结项
 
-新项目使用版本化目标与严格结项检查。已有项目默认保留旧版 Stop 行为。按需在本地创建 Git 忽略的 `config/research.local.json`，键为项目真实绝对路径，值为 `legacy`、`shadow` 或 `enforce`。Shadow 模式沿用旧的 Stop 决策，仅向私有目录记录新版判断。不要直接改写历史台账。
+所有项目执行 enforce。旧的 research.local.json 不能再切换模式。主控在原项目目录调用 astra_cycle 读取当批结果和调度动作。新分析使用 submit=true，阅读后提供 job_id、ack、reason。新建项目应在激活时绑定 conversation_id。只在批准的项目上启用自动调用，分析会消耗 Codex 额度。
 
 ```bash
 python3 scripts/project_doctor.py --project-dir "$PROJECT"
@@ -89,7 +89,7 @@ flowchart LR
     C <-->|"多线程 Stdio MCP (60m 超时 + astra_wait)"| M["codex_astra_mcp.py"]
     M -->|"read-only / --worktree"| A["GPT-6.3-Astra (ultra)"]
     C -->|"评测防篡改锁 + 安全闸门"| G["pre_tool_guard.py + EVAL_PROTOCOL.lock.json"]
-    C -->|"双池进化 -> 归因消融 -> 实验型 Rebuttal"| W["Workflows (Evolution / Ablation Critic / Peer Review)"]
+    C -->|"调度决策 -> 配对归因 -> 独立评审"| W["Workflows (Evolution / Ablation Critic / Peer Review)"]
     C -->|"四维 CoE 终审门禁"| S["stop_goal_gate.py + integrity_audit.py"]
     C -->|"零回显跨节点调度"| K["cluster_ctl.py (node1..nodeN / NAS / Priority Broker)"]
     C <--> B["共享科研记忆总线 (PLAN / GOAL / HYPOTHESIS_TREE / EXPERIMENTS.tsv / CANONICAL_STORYLINE)"]
@@ -98,7 +98,7 @@ flowchart LR
 
 ### 核心特性
 1. **异构双旗舰单写者协同（Carbon × Astra `ultra`）**
-   - `codex_astra_mcp.py` 以纯 Python 3.10+ 标准库多线程架构实现（零第三方 pip 依赖，默认配置 `timeoutSeconds: 3600` 消除 Antigravity 默认 `3m0s` 超时截断，并内置 `ultra >= 1800s` 防误杀下限与实时 JSONL 进度流），运行在宿主机 `ls_core` 下，向 Carbon 暴露 5 个原生工具：
+   - Python 3.10+ 标准库实现。四个模型任务工具、一个回执查询工具和一个协作决策工具。
      - `astra_consult`：严格 `read-only` 沙盒下的实验方案审阅、数学推导验算与 NaN/不收敛根因诊断，返回 `thread_id`（支持长时同步等待或 `background=true` 异步投递）；
      - `astra_code`：默认启用 `--worktree` 在独立 Git worktree 中编写复杂核心模块与单元测试（自动开启受控网络，避免与主工作树发生双写冲突）；
      - `astra_resume`：基于 `thread_id` 进行多轮连续技术辩论与迭代调优；
@@ -114,7 +114,7 @@ flowchart LR
 5. **统一实验调度**
    - 两个探索工作流调用同一个 hypothesis_ctl.py。每次决策最多保留一个优先设计，先查待收结果与剩余预算。
    - 归因比较核对匹配因素与不确定性，独立评审从原始回执计算均分并检查关键问题。
-   - **在跑 v1 项目零中断无损适配（`scripts/migrate_project_v2.py`）**：原生兼容 10 列 v1 `EXPERIMENTS.tsv` 与旧版 `RESEARCH_GOAL.json`，支持一键为收尾期课题生成 `HYPOTHESIS_TREE.json` 与 `CANONICAL_STORYLINE.md` 收敛骨架而不干扰正在运行的 `tmux` 会话。
+   - 迁移脚本先核对原始字段、备份和恢复副本。已完成项目保留历史结论，未完成项目要对最新证据重新签核。
 
 ---
 
@@ -146,7 +146,7 @@ auto_research/
 │   └── self_check.py                        # 端到端回归自检套件
 ├── templates/                               # 共享实验记忆总线模板（RESEARCH_PLAN.md / RESEARCH_GOAL.json / EXPERIMENTS.tsv / BLOCKERS.md）
 ├── workflows/
-│   └── dual_hypothesis_tournament.py        # Antigravity run_workflow 脚本：并行设计多条实验假设 + Astra Ultra 交叉评审
+│   └── dual_hypothesis_tournament.py        # Antigravity run_workflow 脚本：统一调度和 Astra 交叉评审
 ├── codex_profiles/                          # Codex 权限与可选窗口配置
 ├── logs/                                    # [Git 忽略] 旧版审计与 Hook 日志
 └── projects/                                # [Git 忽略] 具体科研子课题实验仓库目录
@@ -258,3 +258,16 @@ peer_review_rebuttal_loop.py 接收 project_dir、manuscript、experiments 实�
 ablation_attribution_critic.py 接收 project_dir 和 claims 列表。每项填写 claim、factor、minimum、direction（higher 或 lower）及 pairs（每项为对照和处理实验 ID）。登记实验时用 --seed 和 --evidence-file runs/controls/ID.json，文件包含 exp_id、primary_metric（例如 wer=0.23）、value、dataset、order、budget、seed、evaluator、decoding、metric 和 factors 字典。每对仅允许一个因素不同。按独立种子差值计算保守的双侧 t 区间，依赖独立性及近似正态假设。缺失或混杂时输出不确定，交互效应需分别检查其他因素开关两种状态。
 
 decision_replay.py 支持 freeze、answer、rate、report 加本地案例代号和输入 JSON。冻结前人工去掉隐含结论、可识别名称及封存材料。freeze 使用 objective、constraints、cutoff、observations（at、control、measurement）、reference、rubric，按序号截断。只把返回的盲包交给受评方。answer 输入 arm、choice、reason，可附消耗、墙钟和 GPU 小时。只把返回的匿名结果交给评分人。rate 用 id、rater 和 MEASURES 全部布尔项，report 传 id，至少两人评分后返回分歧。工具只做本地记录，无法判断自然语言是否暗含答案。
+
+### 迁移操作
+
+选台账没有写入的时点，保持现有任务和主会话。预览及应用使用相同参数。已有任务可用 --phase 指明当前阶段、--approved-queue 说明已批准工作、--evidence 多次指定可公开报告。台账导入只在末列能明确区分决策和备注时修复转义制表符，未知层级标记为 historical。
+
+    python3 scripts/migrate_v3.py --project-dir "$P"
+    python3 scripts/migrate_v3.py --project-dir "$P" --apply "$TOKEN"
+    bash scripts/sync_plugin.sh
+    python3 scripts/project_doctor.py --project-dir "$P" --record
+
+在主会话的 /mcp 菜单仅重载空闲的 auto-research_astra。若有外部程序绕过登记脚本写入台账，可用 python3 scripts/watch_results.py --project-dir "$P" --install 安装单项目 systemd 用户路径监听。用 systemctl --user disable --now 加脚本输出的 .path 名停用。完成项目不安装。台账变化后的分析会消耗 Codex 额度，关闭自动协作前先核对待处理任务。
+
+harvest 期间保持已有任务，禁止仅凭旧签核启动新探索。结果和结论写入指定报告后，确认剩余任务为零并登记当前 Astra 建议，再使用 hypothesis_ctl.py finish-queue --project-dir "$P" --token "$TOKEN" --data '{"outstanding":0,"reason":"实际结论及报告位置"}'。剩余任务和结论由主控依据实际证据核实。自动化不执行揭盲。任何迁移后产生的新记录都要先对账，禁止拿旧备份直接覆盖。

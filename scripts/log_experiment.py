@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Append, query, or summarize structured Auto Research trials in EXPERIMENTS.tsv.
-
-Dual-Schema Seamless Compatibility (v1 <-> v2):
-- Automatically detects existing 10-column v1 `EXPERIMENTS.tsv` files (e.g., live in-flight projects)
-  and appends valid 10-column rows without breaking active parsers or causing column drift.
-- Uses the 13-column v2 multi-fidelity schema (`tier`, `parent_id`, `round_idx`) on newly initialized
-  v2 projects or projects upgraded via `scripts/migrate_project_v2.py --upgrade-tsv`.
-"""
+"""Append 13-column trials. Old ledgers must be imported before recording."""
 
 from __future__ import annotations
 
@@ -144,7 +137,7 @@ def summarize_ledger(tsv_path: Path) -> int:
         print(f"No EXPERIMENTS.tsv found at {tsv_path}")
         return 1
     hdr, rows = parse_ledger(tsv_path)
-    schema_ver = "v2 (13-col multi-fidelity)" if "tier" in hdr else "v1 (10-col legacy-compatible)"
+    schema_ver = "v3 (13-col)" if "tier" in hdr else "historical import"
     by_tier: dict[str, int] = collections.Counter()
     by_dec: dict[str, int] = collections.Counter()
     full_good: list[str] = []
@@ -238,32 +231,8 @@ def append_trial(proj_dir, tsv_path, args):
             clean_cell(args.notes),
         ]
     else:
-        # Seamless v1 10-column compatibility for live running projects!
-        meta_tags: list[str] = []
-        if args.tier and args.tier != "full":
-            meta_tags.append(f"tier={args.tier}")
-        if args.parent_id and args.parent_id != "-":
-            meta_tags.append(f"parent={args.parent_id}")
-        if args.round:
-            meta_tags.append(f"round={args.round}")
-        note_str = clean_cell(args.notes)
-        if meta_tags:
-            tag_prefix = "[" + ", ".join(meta_tags) + "]"
-            note_str = f"{tag_prefix} {note_str}" if note_str != "-" else tag_prefix
-        row = [
-            ts,
-            clean_cell(args.exp_id),
-            clean_cell(sha),
-            clean_cell(args.actor),
-            clean_cell(args.hypothesis),
-            clean_cell(args.config),
-            clean_cell(args.metric),
-            clean_cell(args.guardrails),
-            clean_cell(args.decision),
-            clean_cell(note_str),
-        ]
-
-    if hdr not in (HEADER_V1, HEADER_V2) or len(row) != len(hdr):
+        raise ValueError("Import with migrate_v3.py before recording")
+    if hdr!=HEADER_V2 or len(row)!=len(hdr):
         raise ValueError("Unknown ledger format")
     if not args.exp_id.strip() or clean_cell(args.exp_id) != args.exp_id:
         raise ValueError("Invalid experiment ID")

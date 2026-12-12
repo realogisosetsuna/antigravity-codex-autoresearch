@@ -6,8 +6,8 @@ import sys
 from pathlib import Path
 
 from research_state import HUB_ROOT, GOAL, snapshot, state_dir
+
 sys.path.insert(0, str(HUB_ROOT / "hooks"))
-from stop_goal_gate import legacy_evaluate
 
 
 def main():
@@ -18,11 +18,19 @@ def main():
         p.add_argument("--" + k)
     a = p.parse_args()
     d = a.project_dir.resolve()
-    if any([a.decision, a.reason, a.next_test, a.budget]) and not (a.record and a.decision and a.reason):
+    if any([a.decision, a.reason, a.next_test, a.budget]) and not (
+        a.record and a.decision and a.reason
+    ):
         p.error("decisions require --record, --decision and --reason")
-    event = {k: v for k, v in vars(a).items() if k not in ("project_dir", "record") and v}
-    result = snapshot(d, legacy_evaluate(d / GOAL), a.record, event or None)
-    print(json.dumps(dict(result, private_state=str(state_dir(d))), indent=2, ensure_ascii=False))
+    event = {
+        k: v for k, v in vars(a).items() if k not in ("project_dir", "record") and v
+    }
+    result = snapshot(d, a.record, event or None)
+    print(
+        json.dumps(
+            dict(result, private_state=str(state_dir(d))), indent=2, ensure_ascii=False
+        )
+    )
 
 
 if __name__ == "__main__":

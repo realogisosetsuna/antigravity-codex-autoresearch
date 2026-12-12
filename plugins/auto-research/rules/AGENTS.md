@@ -2,7 +2,7 @@
 
 When working inside an Auto Research project (any repository containing `RESEARCH_PLAN.md` or `RESEARCH_GOAL.json`, or tasks under the Auto Research hub):
 
-1. **Closed-Loop Scientific Execution (ScientistTwo-Enhanced v2.0)**:
+1. **Closed-Loop Scientific Execution (v3.2)**:
    - Call hypothesis_ctl.py next-wave before design. Honor harvest, wait, challenge and stop. Never fill quotas or promote historical labels. New trials require a current token and reservation.
    - Never alter locked evaluation harnesses or test split manifests (`EVAL_PROTOCOL.lock.json`) to inflate metrics.
    - Record every trial into `EXPERIMENTS.tsv` via `scripts/log_experiment.py` (with `--tier subset|full|ablation|rebuttal`, exact Git SHA, primary + guardrail metrics, and decision). Report matched effects and uncertainty. Never prune or launch a rebuttal solely from an average.
@@ -15,7 +15,7 @@ When working inside an Auto Research project (any repository containing `RESEARC
    - For cross-paper or multi-run comparisons, supply `context_budget.evidence` estimates and mark `requires_joint_context` only for inseparable comparisons. Omit `context_profile` to honor the project policy. Check the reported window on the receipt. Resume the same thread at its existing size.
    - Choose `reasoning_effort="persistent"` only for a bounded multi-step task with an observable success test, a budget and a stop condition. It always runs in the background (up to 7200s). Save its `job_id` and use `astra_wait(job_id="<exact ID>", wait_sec=600)`. After an MCP restart, reconnect from the same project with that ID. Carbon retains GPU scheduling and research direction.
    - Default to read-only consultation (`astra_consult` / `astra_review`); when delegating code authoring (`astra_code`), keep `use_worktree: true` so Astra edits an isolated Git worktree, then verify and merge cleanly.
-   - Escalate to Astra (`ultra`) at high-leverage points: (a) 0-to-1 core algorithm/module authoring, (b) >=2 consecutive stalled iterations or unresolved bugs, (c) mandatory `astra_review` before launching multi-GPU or cross-node training runs, or (d) mathematical/statistical verification.
+   - Start each handoff with astra_cycle. Consult Astra during routine analysis, competing design and pre-flight review. Include primary results, controls and counterexamples. Keep analysis, design and final review in separate threads. Read and reconcile receipts before proceeding with new work.
 
 3. **Multi-Node GPU Scheduling, Standby Reserve SOP & Storage**:
    - Never echo SSH credentials or subscription secrets to stdout, argv, or logs. Always use `scripts/cluster_ctl.py` (zero-echo SSH built in, configured via `config/cluster.local.json`).
