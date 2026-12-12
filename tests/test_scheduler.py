@@ -123,7 +123,7 @@ class Scheduler(unittest.TestCase):
             ):
                 view = self.verdict("inconclusive", results=[str(i)])
         self.assertEqual(view["action"], "challenge")
-        self.c["id"]="discriminator"
+        self.c["id"] = "discriminator"
         self.start()
         self.assertTrue(h.request_design.call_args.args[3])
         self.assertEqual(self.verdict("abandon")["action"], "stop")
@@ -161,3 +161,22 @@ class Scheduler(unittest.TestCase):
             self.assertEqual(json.loads(f.getvalue())["action"], "propose")
         self.assertEqual((self.p / h.TREE).read_bytes(), before)
         h.request_design.assert_not_called()
+
+    def test_isolated_implementation_once(self):
+        with patch.object(
+            h.astra.bridge, "check_git_state", return_value=(True, True)
+        ), patch.object(
+            h.astra.bridge, "is_forbidden_write_dir", return_value=None
+        ), patch.object(
+            h.astra.bridge, "handle_astra_code", return_value="work"
+        ) as submit:
+            with self.assertRaises(ValueError):
+                self.op("implement", id="one")
+            self.start()
+            result = self.op("implement", id="one")
+            self.assertEqual(result["implementation"]["one"]["job_id"], "work")
+            with self.assertRaises(ValueError):
+                self.op("implement", id="one")
+            submit.assert_called_once()
+            self.assertTrue(submit.call_args.args[0]["use_worktree"])
+            self.assertFalse(submit.call_args.args[0]["enable_network"])

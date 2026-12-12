@@ -83,3 +83,13 @@ python3 scripts/context_report.py --project-dir "$P" --joint --evidence-tokens 2
 `job_id` 用于收取一次调用，`thread_id` 用于续接同一问题。MCP 重载后，从原项目用 `astra_wait(job_id="实际任务ID", wait_sec=600)` 查询。超时或失联时先核对工作树与产物，避免重放写操作。
 
 普通 MCP 任务默认使用 `ultra`，进程预算 2,400 秒，最多 3,600 秒，单次等待最长 3,540 秒。默认 `ultra` 和 `high` 的进程预算下限分别为 1,800 和 900 秒。可通过服务进程的 `ASTRA_MODEL` 和 `ASTRA_REASONING_EFFORT` 设置手动任务默认值。可用 `background=true` 异步执行。只有具备验收测试、预算和停止条件的多步任务才考虑 `persistent`。它始终在后台运行并立即返回任务 ID，默认运行预算 7,200 秒，可指定 30 至 7,200 秒。即使 MCP 重载也应按原 ID 收取结果，未结束或残缺的输出不能作为成功凭证。自动协作的项目级分析独立于这些手动任务。
+
+## 配对统计与实现
+
+在 `config/evidence.local.json` 逐文件登记已评测且允许用于当前阶段的逐项 JSON。提供台账中的 `exp_id`、相对路径 `file` 和 `sha256`，另填方法名 `arm`、整数训练种子 `seed` 和经核实的协议标签 `protocol`。JSON 以数据划分名为键，值为包含唯一 `id` 和数值指标的对象列表。配对工具只向模型提供字段目录和汇总结果。
+
+`paired_statistics` 接受 `arms="A,B"` 或 `arms="A,B,C,D"`，另传 `split` 和 `metric`。结果为 A−B 或 (A−B)−(C−D)，使用原始单位，样本等权。要求协议、训练种子集合、样本及相应的 `ref_len` 一致。按样本共同重采样 2,000 次，报告 95% 区间和各训练种子的效应。区间仅针对已观测的种子，未做多重比较校正。语料级加权统计需单独计算。
+
+设计时给出实现方案 `implementation`、CPU 测试与预期结果 `verification` 和统计分析计划 `analysis_plan`。已有代码足够时直接复用。需要修改代码时，确认项目已提交初始版本、`action=wait`，且 `implementation` 中该候选的 `state=available`。主控只传 `astra_cycle(implement="候选 ID", token="当前令牌")`。
+
+每个保留候选只能派发一次实现任务。任务使用独立 Git 工作树，`persistent` 预算 3,600 秒，关闭联网，隐藏 GPU。只做最小代码修改与 CPU 验证，禁止训练、修改台账或评测锁、提交、合并与推送。主控用 `astra_wait` 按具体任务 ID 收取结果，检查差异和测试后决定是否合入。若派发状态为 `uncertain`，先核对私有回执。收获已批准队列期间不开放此入口。

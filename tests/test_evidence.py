@@ -82,6 +82,45 @@ class Evidence(unittest.TestCase):
         self.assertIn("win=12", res)
         self.assertNotIn("win=12", (self.p / "reads.jsonl").read_text())
 
+    def test_paired_statistics(self):
+        import paired_evidence as paired
+
+        sources = {}
+        for i, arm in enumerate("ABCD"):
+            data = dict(
+                dev=[dict(id="a", score=i, transcript="secret"), dict(id="b", score=i)],
+                blind=[dict(id="x", score=3)],
+            )
+            sources[arm] = dict(
+                samples=paired.index(data, e.DENY),
+                arm=arm,
+                seed=42,
+                exp_id=arm,
+                protocol="matched",
+                lines=[],
+            )
+        self.assertNotIn("secret", str(sources))
+        self.assertNotIn("blind", str(sources))
+        self.assertNotIn("samples", str(e.catalog(dict(sources=sources))))
+
+        def run(arms):
+            return e.lookup(
+                dict(sources=sources),
+                "paired_statistics",
+                dict(arms=arms, split="dev", metric="score"),
+            )["hits"][0]
+
+        self.assertEqual(run("A,B,C,D")["delta"], 0)
+        self.assertEqual(run("A,B")["item_percentile_95"], [-1, -1])
+        sources["B"]["seed"] = 43
+        with self.assertRaises(ValueError):
+            run("A,B")
+        sources["B"]["seed"] = 42
+        sources["B"]["samples"]["dev"].popitem()
+        with self.assertRaises(ValueError):
+            run("A,B")
+        self.assertFalse(paired.index(dict(dev=[dict(id="x"), dict(id="x")]), e.DENY))
+
     def test_explicit_active_reports_only(self):
         p = self.p
         md = "reports/active/R1/SUMMARY.md"

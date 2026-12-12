@@ -12,7 +12,7 @@ Use the [MCP tools](../../README.md) from the project owner session. Pass the ab
 ## Analyze an evidence batch
 
 1. Call `astra_cycle` after each batch. If the status is `new` and analysis is authorized, request `submit=true`. For `pending`, keep the job ID and continue collecting approved results.
-2. When `ready`, compare the advice with the ledger, matching controls and counterexamples outside the recent 12 rows. Use `astra_consult` for a targeted read-only check if needed. Do not send sealed evidence or secrets.
+2. When `ready`, check `evidence.reads` for actual control, source and paired checks. Lead with the strongest supported quantitative claim for each comparator. Separate scope from blockers and close questions answered by existing evidence. Use `astra_consult` for a targeted read-only check if needed. Do not send sealed evidence or secrets.
 3. Call `astra_cycle` with the exact `job_id`, `ack` and `reason`. Choose `accept`, `adapt` or `reject` and explain what changes the next decision. Use `defer` for an unresolved issue and revisit it before advancing.
 4. If blocked, capture the symptom, evidence, job ID and next falsifiable test in `BLOCKERS.md`. After two stalled iterations or an unexpected regression, consult Astra with exact observations and counterexamples. Confirm the state before considering a retry.
 
@@ -26,4 +26,6 @@ On `login01`, the read-only sandbox for `astra_resume` may fail to spawn `/bin/s
 
 ## Integrate changes
 
-Use `astra_code` with `use_worktree=true` on a repository with an initial commit. Network access defaults to enabled. Keep all writable directories inside the isolated workspace. Scope access to what the task needs. Inspect the reported branch, uncommitted changes and tests before merging. Use `astra_review` for leakage, metrics, tensor shapes, node paths and device binding. Check offline execution and per-job scratch. Resolve blocker and major findings before launching compute.
+For a reserved candidate with `state=available`, pass only `implement=id` and the current `token` to `astra_cycle`. Collect the implementation by job ID, inspect CPU test results and review the worktree before integration. Skip dispatch during harvest or when the existing code suffices.
+
+For other authorized tasks use `astra_code` with `use_worktree=true` on a repository with an initial commit. Network access defaults to enabled. Keep all writable directories inside the isolated workspace. Scope access to what the task needs. Inspect the reported branch, uncommitted changes and tests before merging. Use `astra_review` for leakage, metrics, tensor shapes, node paths and device binding. Check offline execution and per-job scratch. Resolve blocker and major findings before launching compute.

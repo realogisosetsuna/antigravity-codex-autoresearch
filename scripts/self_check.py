@@ -254,7 +254,7 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
     for t in tools:
         props = t["inputSchema"]["properties"]
         if t["name"] == "astra_cycle":
-            check(set(props) == {"ack", "reason", "job_id", "submit"}, "Astra cycle decision schema")
+            check(set(props) == {"ack", "reason", "job_id", "submit", "implement", "token"}, "Astra cycle decision schema")
         elif t["name"] == "astra_wait":
             check("job_id" in props and "wait_sec" in props, "astra_wait schema exposes job_id & wait_sec")
         else:
