@@ -18,7 +18,27 @@ import codex_astra_mcp as m
 
 FAKE = """#!/usr/bin/python3
 import json,sys,time,pathlib
-message=sys.stdin.read().strip().splitlines()[-1]
+prompt=sys.stdin.read()
+message=prompt.strip().splitlines()[-1]
+if "Independent experiment preflight." in prompt:
+    assert "--output-schema" in sys.argv
+    assert "full-suite reruns" in prompt
+    assert 'model_reasoning_effort="ultra"' in sys.argv
+    followup="final targeted recheck" in prompt
+    result=dict(checked=["runner.py:7 KL path traced"],blockers=[],missing=[],notes=[])
+    if followup:
+        assert "biased gradient" in prompt and "optional hardening example" not in prompt
+        assert "finite difference" in prompt
+    else:
+        result["notes"].append("optional hardening example")
+    if "hold wave" in prompt:
+        result["blockers"].append(dict(file_line="runner.py:7",actual_trigger="terminal SDE",
+            evidence="conditional term detached",impact="biased gradient",minimal_fix_or_test="restore coupling"))
+    print(json.dumps({"type":"thread.started","thread_id":"review-test"}))
+    print(json.dumps({"type":"item.completed","item":{"type":"command_execution","exit_code":0}}))
+    pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(result))
+    print(json.dumps({"type":"turn.completed"}))
+    sys.exit(0)
 if message=="retry" and not pathlib.Path("retry").exists():
     pathlib.Path("retry").touch()
     print("routing discovery timed out",file=sys.stderr)
@@ -113,6 +133,68 @@ class RuntimeTests(unittest.TestCase):
             text, err = self.rpc("astra_consult", cwd=str(self.p), prompt=prompt)
             self.assertTrue(err, text)
             self.assertIn("diagnostic", text)
+
+    def test_review_survives_restart_and_stops_after_one_recheck(self):
+        args = dict(cwd=str(self.p), review_id="wave", focus_prompt="hold wave")
+        result, error = self.rpc("astra_review", **args, background=True)
+        self.assertFalse(error, result)
+        job = re.search(r"\d{8}_\d{6}_astra_review_[0-9a-f]+", result)[0]
+        first, error = self.rpc("astra_wait", job_id=job, wait_sec=8)
+        self.assertFalse(error, first)
+        self.assertIn("**BLOCKED**", first)
+        self.assertNotIn("astra_resume", first)
+        self.assertIn(job, self.rpc("astra_review", **args)[0])
+        args.update(changes="fix replay, finite difference test still fails")
+        second, error = self.rpc("astra_review", **args)
+        self.assertFalse(error, second)
+        self.assertIn("**BLOCKED**", second)
+        self.assertIn("Stop review", second)
+        self.assertIn("effort=`ultra`", second)
+        self.assertIn("Review closed", self.rpc("astra_review", **args)[0])
+        self.assertTrue(self.rpc("astra_resume", cwd=str(self.p), thread_id="review-test", prompt="again")[1])
+        rows = [json.loads(f.read_text()) for f in (rt.private_root() / "jobs").glob("*/state.json")]
+        self.assertEqual(len(rows), 2)
+        self.assertIn(job, [r["previous_review"] for r in rows])
+
+    def test_review_notes_do_not_block_and_other_launches_stay_independent(self):
+        args = dict(cwd=str(self.p), review_id="wave-1")
+        first, error = self.rpc("astra_review", **args)
+        self.assertFalse(error, first)
+        self.assertIn("**NO_BLOCKERS**", first)
+        self.assertIn("optional hardening example", first)
+        self.assertIn("Review closed", self.rpc("astra_review", **args, changes="more")[0])
+        alignment, error = self.rpc("astra_review", **args, purpose="alignment")
+        self.assertFalse(error, alignment)
+        self.assertIn("FINAL Independently check equations", alignment)
+        args.update(review_id="wave-2", focus_prompt="hold wave")
+        self.assertTrue(self.rpc("astra_review", **args, changes="unknown prior")[1])
+        self.assertIn("**BLOCKED**", self.rpc("astra_review", **args)[0])
+        args.update(focus_prompt="resolved", changes="finite difference matches")
+        self.assertIn("**NO_BLOCKERS**", self.rpc("astra_review", **args)[0])
+
+    def test_review_requires_evidence(self):
+        report = dict(checked=["runner.py:10"], blockers=[], missing=[], notes=[])
+        row = dict(state="SUCCEEDED", last_message=json.dumps(report))
+        self.assertEqual(m.preflight.verdict(row), "INCOMPLETE")
+        row.update(tool_results={"command_execution_ok": 1})
+        for patch in ({"missing": ["check data overlap"]}, {"checked": [" "]},
+                      {"blockers": [{"actual_trigger": ""}]}):
+            row["last_message"] = json.dumps({**report, **patch})
+            self.assertEqual(m.preflight.verdict(row), "INCOMPLETE")
+        self.assertEqual(m.preflight.verdict(dict(state="FAILED")), "INCOMPLETE")
+
+    def test_new_and_attached_clients_only_use_ultra_or_persistent(self):
+        old = ("low", "medium", "high", "xhigh", "max")
+        for requested in (*old, "ultra", "persistent"):
+            expected = "persistent" if requested == "persistent" else "ultra"
+            self.assertEqual(m.run_settings(dict(reasoning_effort=requested))[1], expected)
+            state = dict(release="3.6.1", tool="astra_consult", reasoning_effort=requested, timeout_sec=900)
+            cfg = dict(cmd=["-c", f'model_reasoning_effort="{requested}"'])
+            rt.prepare_invocation(state, cfg)
+            self.assertEqual(state["reasoning_effort"], expected)
+            self.assertEqual(cfg["cmd"][-1], f'model_reasoning_effort="{expected}"')
+            if requested in old:
+                self.assertEqual(state["timeout_sec"], 1800)
 
     def test_structure(self):
         schema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}

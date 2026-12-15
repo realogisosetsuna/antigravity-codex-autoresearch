@@ -11,7 +11,7 @@ description: >-
 
 - Maintain `CANONICAL_STORYLINE.md`. Tie each claim to experiment IDs, code revision, data, compute budget, guardrails and negative findings. Generate tables and figures from verified outputs.
 - Run `workflows/ablation_attribution_critic.py` with `project_dir` and `claims`. For each claim supply the factor, direction, minimum practical effect and pairs of control and treatment IDs. Require one changed factor per pair. Report paired effects, intervals, missing controls and possible interactions.
-- Ask `astra_review` to check equations against implementation. Carbon records verified mappings in `runs/method_code_alignment.json`. Include `aligned`, `discrepancies` and `mappings` with `claim`, `file`, `start_line` and `end_line`. A valid line range alone cannot prove equivalence.
+- Ask `astra_review` with `purpose="alignment"` to check equations against implementation. Carbon records verified mappings in `runs/method_code_alignment.json`. Include `aligned`, `discrepancies` and `mappings` with `claim`, `file`, `start_line` and `end_line`. A valid line range alone cannot prove equivalence.
 
 ## Review independently
 

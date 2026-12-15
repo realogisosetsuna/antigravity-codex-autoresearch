@@ -21,6 +21,25 @@ import astra_context as windows
 from research_state import GOAL, VERSION, now, private_root, read, save, version
 
 
+def effective_effort(requested):
+    """Normalize older clients' reasoning settings without rejecting a research task."""
+    if requested in ("low", "medium", "high", "xhigh", "max"):
+        return "ultra"
+    if requested not in ("ultra", "persistent"):
+        raise ValueError(f"Unsupported reasoning_effort: {requested!r}")
+    return requested
+
+
+def prepare_invocation(state, cfg):
+    # An attached MCP can predate this worker. Apply the same floor to its actual CLI.
+    requested = state["reasoning_effort"]
+    effort = effective_effort(requested)
+    if effort != requested:
+        pos = cfg["cmd"].index(f'model_reasoning_effort="{requested}"')
+        cfg["cmd"][pos] = f'model_reasoning_effort="{effort}"'
+        state.update(reasoning_effort=effort, timeout_sec=max(1800, state["timeout_sec"]))
+
+
 def identity(pid):
     """Avoid matching a recycled Linux PID after reconnection or reboot."""
     try:
@@ -346,6 +365,7 @@ def worker(folder):
     cfg = {}
     try:
         cfg = json.load(sys.stdin)
+        prepare_invocation(state, cfg)
         supervise(folder, state, cfg)
     except Exception as exc:
         state.update(

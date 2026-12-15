@@ -10,7 +10,7 @@
 | `astra_consult` | 分析指定证据、实验方案或故障。 |
 | `astra_code` | 在独立 Git 工作树实现并测试有明确边界的改动。 |
 | `astra_resume` | 用 `thread_id` 续接同项目、同目标的可用线程。 |
-| `astra_review` | 审查代码、提交或分支差异。 |
+| `astra_review` | 长跑前按 `review_id` 独立审查，必要时带 `changes` 定向复审一次。公式核对用 `purpose="alignment"`。 |
 | `astra_wait` | 用 `job_id` 查询进度或收取后台结果。 |
 
 `PreToolUse` 检查受保护的文件和高风险操作。`Stop` 在符合条件的回合检查目标归属和完成证据。外部直接执行的命令仍需自行核对权限和资源归属。

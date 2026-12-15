@@ -75,7 +75,33 @@ python3 scripts/context_report.py --project-dir "$P" --joint --evidence-tokens 2
 
 `job_id` 用于收取一次调用，`thread_id` 用于续接同一问题。MCP 重载后，从原项目用 `astra_wait(job_id="实际任务ID", wait_sec=600)` 查询。超时或失联时先核对工作树与产物，避免重放写操作。
 
-普通 MCP 任务默认使用 `ultra`，进程预算 2,400 秒。可通过服务进程的 `ASTRA_MODEL` 和 `ASTRA_REASONING_EFFORT` 设置手动任务默认值。可用 `background=true` 异步执行。只有具备验收测试、预算和停止条件的多步任务才考虑 `persistent`。它立即返回任务 ID，最长运行 7,200 秒。自动协作的项目级分析独立于这些手动任务。
+系统只使用 `ultra` 和 `persistent` 两档。初审、复审和常规咨询默认使用 `ultra`，进程预算 2,400 秒。旧调用或 `ASTRA_REASONING_EFFORT` 设置的较低档位会提升到 `ultra`。可用 `background=true` 异步执行。具备验收测试、预算和停止条件的多步任务可选择 `persistent`，立即返回任务 ID，最长运行 7,200 秒。该设置仅作用于 Auto Research 调用的 Astra。
+
+## 上卡前审查
+
+长跑和跨节点训练前由 Carbon 指定实际命令、配置、数据边界和已有测试。每个独立实验用一个固定的 `review_id`。同一轮修复即使换了提交也沿用原 ID。省略时，同一主控项目、工作目录、目标版本和绑定会话共享一个默认 ID。
+
+```text
+astra_review(cwd="/path/to/project", review_id="wave-1", base_branch="main",
+             focus_prompt="计划运行 train.py --config wave1.yaml，核对 KL 梯度、训练集隔离和单卡绑定。已有测试见 reports/wave1.txt")
+```
+
+| 返回结果 | 主控如何处理 |
+| --- | --- |
+| `NO_BLOCKERS` | 当前检查范围内没有阻塞项。核对独立的数据锁、资源授权和启动前提后结束审查。 |
+| `BLOCKED` | 核对实际触发条件、代码位置、证据和影响。修复后用最小回归测试验证。缺少校准产物时，生成并核对产物即可。 |
+| `INCOMPLETE` | 缺少关键证据或没有成功查阅记录。补齐具体检查。失败、超时或仅有中间输出也不能视为通过。 |
+
+只在本地测试无法解决关键疑问时复审一次，沿用原 ID，并在 `changes` 中附修复差异和测试证据。复审只带入阻塞项与关键缺口。未解决的问题由主控实测关闭，或暂停受影响的实验。重复请求不会重新派单，旧回执不能授权新代码。
+
+```text
+astra_review(cwd="/path/to/project", review_id="wave-1", commit_sha="修复提交",
+             focus_prompt="沿用 wave1.yaml", changes="恢复条件 KL 的梯度项，有限差分已通过，需核对第二子步是否重复计入")
+```
+
+只对计划运行中可达的风险要求整改。例如默认输出目录确实指向冻结数据时应阻止写入。假设有人另造软链接或篡改计数器的情形只记为建议。不要为清空 `notes` 修改代码、重跑全套测试或更换 ID 追求签字。涉及共享行为、广泛影响或明确要求时保留全套测试。
+
+论文公式核对单独用 `purpose="alignment"`。正式双审与证据完整性要求见[证据与结项](evidence.md)。
 
 ## 配对统计与实现
 

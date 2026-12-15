@@ -24,4 +24,11 @@ Use the [MCP tools](../../README.md) from the project owner session. Pass the pr
 
 ## Integrate changes
 
-Use `astra_code` with `use_worktree=true` on a repository with an initial commit. Network access defaults to enabled. Scope access to what the task needs. Inspect the reported branch, uncommitted changes and tests before merging. Use `astra_review` for leakage, metrics, tensor shapes, node paths and device binding. Resolve material findings before launching compute.
+Use `astra_code` with `use_worktree=true` on a repository with an initial commit. Network access defaults to enabled. Scope access to what the task needs. Inspect the reported branch, uncommitted changes and tests before merging.
+
+## Review a planned launch
+
+1. Call `astra_review` once before long or cross-node training. Use a stable `review_id` for the experiment across repair commits. In `focus_prompt` give the actual command, inputs, key equations, controls, resource boundaries and relevant tests. Use Ultra for both passes. Keep final paper review separate.
+2. Verify each blocker against the intended run. Record the trigger, evidence, impact and smallest fix. Distinguish missing prerequisites from code defects. Confirm a missing input once locally. Resolve unsubstantiated risks with evidence. Optional hardening, off-path scenarios and style suggestions require no fixes or review rounds.
+3. Reuse current test reports. Test changed behavior and affected dependencies. Run the full suite only for broad changes, shared invariants or explicit requirements. Keep a minimal patch. Do not add general defenses solely for reviewer satisfaction.
+4. If local evidence cannot settle a material issue, call `astra_review` once more with the same `review_id` and `changes` describing fixes and focused tests. After that, verify locally or defer the affected run. Never renew the review through a different key, consultation or resume. Missing evidence, a failed call or an exhausted budget cannot establish clearance. Keep unrelated approved work moving.
