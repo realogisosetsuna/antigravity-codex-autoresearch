@@ -144,7 +144,7 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
             os.environ.pop(key, None)
         import codex_astra_mcp as mcp_mod
 
-        check(mcp_mod.clamp_timeout(120, "high") >= 900, "High timeout floor")
+        check(mcp_mod.clamp_timeout(120, "high") >= 1800, "Legacy efforts inherit the ultra timeout floor")
         check(mcp_mod.run_settings({}) == ("gpt-6.3-astra", "ultra", 2400, 2400), "MCP Astra defaults")
         check(mcp_mod.clamp_timeout(120, "ultra") >= 1800, "Ultra timeout floor")
         check(mcp_mod.clamp_wait_sec(7200, 0) < 3600, "MCP wait fits the transport timeout")
@@ -255,6 +255,9 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
     )
     for t in tools:
         props = t["inputSchema"]["properties"]
+        if t["name"] == "astra_review":
+            check({"review_id", "changes"} <= set(props) and props["purpose"]["default"] == "launch"
+                  and set(props["purpose"]["enum"]) == {"launch", "alignment"}, "Experiment preflight schema")
         if t["name"] == "astra_cycle":
             check(set(props) == {"ack", "reason", "job_id", "submit", "implement", "token"}, "Astra cycle decision schema")
         elif t["name"] == "astra_wait":
@@ -263,7 +266,7 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
             check(set(props["context_profile"]["enum"]) == {"auto", "inherit", "standard", "extended"}
                   and "context_budget" in props, f"{t['name']} exposes optional window settings")
             effort = props["reasoning_effort"]
-            check(effort["default"] == "ultra" and {"ultra", "persistent"} <= set(effort["enum"])
+            check(effort["default"] == "ultra" and {"ultra", "persistent"} == set(effort["enum"])
                   and "background" in props and "gpt-6.3-astra" in t["description"],
                   f"{t['name']} advertises 6.3 Ultra + Persistent and background mode")
     check(by_id[3]["result"]["isError"] is True, "MCP blocks writes to configured frozen_readonly_paths")

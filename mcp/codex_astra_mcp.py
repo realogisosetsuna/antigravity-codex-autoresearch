@@ -12,7 +12,7 @@ Architecture:
 - Use ultra for bounded research advice. Persistent jobs are opt-in and always return a job ID.
 - Paired with `"timeoutSeconds": 3600` in `mcp_config.json` to eliminate Antigravity's 3m0s default cutoff.
 - Multi-threaded concurrent JSON-RPC dispatch (`ping`, `tools/list`, `astra_wait`, and parallel `astra_*` calls never block).
-- Effort-aware minimum timeout floors (`ultra` >= 1800s, `max` >= 1500s, `xhigh` >= 1200s, `high` >= 900s)
+- Effort-aware minimum timeout floors (`ultra` >= 1800s, including legacy effort settings)
   with `DEFAULT_TIMEOUT_SEC = 2400` (40 min) so accidental small `timeout_sec` values never `SIGTERM` Astra mid-thought.
 - Real-time JSONL stream tracking, MCP `notifications/progress` heartbeats every 15s, optional `background=true` /
   `wait_sec` non-blocking windowing, and `astra_wait` for polling or losslessly recovering in-flight / completed runs.
@@ -46,7 +46,8 @@ from ar_config import autonomous_tools, control_path, project_path, RuntimeProfi
 
 import astra_runtime as runtime
 import astra_context as windows
-from research_state import VERSION, private_root, mode, save, now, state_dir, read, GOAL, version
+import astra_preflight as preflight
+from research_state import VERSION, private_root, mode, save, now, state_dir, read, GOAL, version, digest, exclusive
 
 SERVER_NAME = "auto-research-codex"
 SERVER_VERSION = VERSION
@@ -55,8 +56,8 @@ DEFAULT_PROTOCOL = "2024-11-05"
 
 CALL_LOG_DIR = HUB_ROOT / "logs" / "astra_calls"
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.3-astra")
-DEFAULT_EFFORT = os.environ.get("ASTRA_REASONING_EFFORT", "ultra")
-VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+DEFAULT_EFFORT = runtime.effective_effort(os.environ.get("ASTRA_REASONING_EFFORT") or "ultra")
+VALID_EFFORTS = ["ultra", "persistent"]
 DEFAULT_TIMEOUT_SEC = 2400
 MAX_TIMEOUT_SEC = 3600
 # A Codex process may outlive one MCP request. Leave time to return the job ID.
@@ -64,11 +65,6 @@ MAX_WAIT_SEC = 3540
 PERSISTENT_TIMEOUT_SEC = 7200
 
 EFFORT_MIN_TIMEOUT_SEC: dict[str, int] = {
-    "low": 300,
-    "medium": 600,
-    "high": 900,
-    "xhigh": 1200,
-    "max": 1500,
     "ultra": 1800,
     "persistent": 30,  # Respect explicit shorter trial budgets.
 }
@@ -244,9 +240,9 @@ def apply_smart_proxy_env(env: dict[str, str], prof: RuntimeProfile) -> None:
 
 
 def clamp_timeout(val: Any, effort: str = DEFAULT_EFFORT) -> int:
-    """Clamp wall-clock timeout while preventing accidental short timeouts on high/ultra reasoning."""
+    """Clamp wall-clock timeout while preventing accidental short timeouts on Ultra."""
     allow_short = os.environ.get("ASTRA_ALLOW_SHORT_TIMEOUT") == "1"
-    floor = 30 if allow_short else EFFORT_MIN_TIMEOUT_SEC.get(effort, 900)
+    floor = 30 if allow_short else EFFORT_MIN_TIMEOUT_SEC[runtime.effective_effort(effort)]
     default, cap = DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT_SEC
     if effort == "persistent":
         default = cap = PERSISTENT_TIMEOUT_SEC
@@ -268,9 +264,7 @@ def clamp_wait_sec(val: Any, fallback: int) -> int:
 def run_settings(args: dict[str, Any]) -> tuple[str, str, int, int]:
     """Resolve CLI overrides and independent process and RPC time budgets."""
     model = str(args.get("model") or DEFAULT_MODEL).strip()
-    effort = str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip()
-    if effort not in VALID_EFFORTS:
-        raise ValueError(f"Unsupported reasoning_effort: {effort!r}")
+    effort = runtime.effective_effort(str(args.get("reasoning_effort") or DEFAULT_EFFORT).strip())
     timeout_sec = clamp_timeout(args.get("timeout_sec"), effort)
     background = effort == "persistent" or args.get("background", False)
     wait_sec = 0 if background else clamp_wait_sec(args.get("wait_sec"), timeout_sec)
@@ -333,7 +327,7 @@ def format_result_markdown(
         header_lines.append(f"- **model**: `{res['model']}`")
     if res.get("job_id"):
         header_lines.append(f"- **job_id**: `{res['job_id']}`")
-    if res.get("thread_id"):
+    if res.get("thread_id") and not res.get("preflight"):
         header_lines.append(f"- **thread_id**: `{res['thread_id']}` (pass to `astra_resume` for multi-turn follow-up)")
     if extra_meta:
         for k, v in extra_meta.items():
@@ -345,6 +339,8 @@ def format_result_markdown(
     body = res.get("last_message") or "(No message returned by Codex)"
     if is_err:
         body = "Incomplete invocation. Any partial output is diagnostic only.\n" + body
+    elif res.get("review_scope"):
+        body = preflight.render(res)
     sections = ["\n".join(header_lines), "---", body]
     if res.get("event_errors"):
         sections.append("\n#### Reported Errors\n" + "\n".join(f"- {e}" for e in res["event_errors"]))
@@ -387,7 +383,7 @@ def start_codex_job(
     audit_extra: dict[str, Any] | None = None,
 ) -> Path:
     env = codex_environment(prof)
-    if (audit_extra or {}).get("research_role"):
+    if (audit_extra or {}).get("research_role") or (audit_extra or {}).get("review_scope"):
         env["CUDA_VISIBLE_DEVICES"] = ""
     apply_smart_proxy_env(env, prof)
     if prof.use_node_local_sqlite:
@@ -396,7 +392,9 @@ def start_codex_job(
         goal = read(control_path(cwd, GOAL))
         status = read(state_dir(cwd) / "status.json", {})
         context = {k:goal.get(k) for k in ("goal_version", "objective", "constraints", "current_phase")}
-        if status.get("revision") == version(goal):
+        if (audit_extra or {}).get("review_scope"):
+            context.pop("objective", None)
+        elif status.get("revision") == version(goal):
             context["decision"] = status.get("last_decision", {})
         prompt_stdin = ("[Project context, subordinate to current instructions]\n"
                         + json.dumps(context, ensure_ascii=False)[:5000] + "\n" + prompt_stdin)
@@ -448,11 +446,16 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return "Missing required `prompt`.", True
-    prof, _, cred_file = get_runtime_context()
-    cwd, err = resolve_cwd(args.get("cwd"), prof)
+    cwd, err = resolve_cwd(args.get("cwd"), get_runtime_profile())
     if err or cwd is None:
         return err or "Invalid cwd", True
 
+    job, wait_sec = _start_advice(args, cwd, prompt)
+    return await_job_with_progress(job, wait_sec, progress_token)
+
+
+def _start_advice(args, cwd, prompt, *, review=None):
+    prof, _, cred_file = get_runtime_context()
     model, effort, timeout_sec, wait_sec = run_settings(args)
     output_schema = args.get("output_schema")
 
@@ -472,7 +475,7 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
     codex_bin = find_codex_bin(prof)
     tmp_root = prof.ensure_isolated_tmp()
 
-    tmp = Path(tempfile.mkdtemp(prefix="astra_consult_", dir=str(tmp_root)))
+    tmp = Path(tempfile.mkdtemp(prefix="astra_review_" if review else "astra_consult_", dir=str(tmp_root)))
     last_msg = tmp / "last_message.md"
     cmd = [
         codex_bin,
@@ -499,8 +502,8 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
 
     job = start_codex_job(
         prof=prof,
-        tool_name="astra_consult",
-        title="Astra Evidence Consultation",
+        tool_name="astra_review" if review else "astra_consult",
+        title="Astra Independent Review" if review else "Astra Evidence Consultation",
         cmd=cmd,
         prompt_stdin=full_prompt,
         prompt_audit=prompt,
@@ -512,8 +515,9 @@ def handle_astra_consult(args: dict[str, Any], progress_token: Any = None) -> tu
         tmpdir=tmp,
         last_msg_path=last_msg,
         context_args=args,
+        audit_extra=review,
     )
-    return await_job_with_progress(job, wait_sec, progress_token)
+    return job, wait_sec
 
 
 def handle_astra_code(args: dict[str, Any], progress_token: Any = None, *, reservation=None):
@@ -636,10 +640,12 @@ def handle_astra_resume(args: dict[str, Any], progress_token: Any = None) -> tup
         return err or "Invalid cwd", True
 
     project = runtime.project_root(cwd)
+    info = windows.previous(runtime.client_scope()[0], project, thread_id)
+    if info.get("preflight"):
+        return "Use astra_review with the same review_id and changes for a targeted recheck.", True
     goal_path = control_path(project, GOAL)
     full = autonomous_tools() and args.get("writable") is not False
     if goal_path.is_file():
-        info = windows.previous(runtime.client_scope()[0], project, thread_id)
         if (not info.get("window") or info.get("goal_revision") != version(read(goal_path))
                 or info.get("research_role") or info.get("model") != run_settings(args)[0]):
             return "Start a fresh consultation with a handoff. This thread is untracked, private, or from a different goal/model.", True
@@ -710,94 +716,56 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
     if err or cwd is None:
         return err or "Invalid cwd", True
 
-    base_branch = str(args.get("base_branch") or "").strip()
-    commit_sha = str(args.get("commit_sha") or "").strip()
-    focus_prompt = str(args.get("focus_prompt") or "").strip()
-    model, effort, timeout_sec, wait_sec = run_settings(args)
-
+    base = str(args.get("base_branch") or "").strip()
+    commit = str(args.get("commit_sha") or "").strip()
+    focus = str(args.get("focus_prompt") or "").strip()
+    purpose = args.get("purpose", "launch")
     is_git, _ = check_git_state(cwd)
-    codex_bin = find_codex_bin(prof)
-    tmp_root = prof.ensure_isolated_tmp()
-
-    full=autonomous_tools()
-    if is_git and not focus_prompt and not args.get("background"):
-        tmp = Path(tempfile.mkdtemp(prefix="astra_review_", dir=str(tmp_root)))
-        last_msg = tmp / "last_message.md"
-        cmd = [
-            codex_bin,
-            *prepare_codex_exec_flags(prof, full=full),
-            "exec",
-            "review",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{effort}"',
-            *(autonomous_flags() if full else ["-c",'approval_policy="never"',"-c",'sandbox_mode="read-only"']),
-            "--json",
-            "-o",
-            str(last_msg),
-        ]
-        if commit_sha:
-            cmd.extend(["--commit", commit_sha])
-        elif base_branch:
-            cmd.extend(["--base", base_branch])
-        else:
-            cmd.append("--uncommitted")
-
-        job = start_codex_job(
-            prof=prof,
-            tool_name="astra_review",
-            title="Astra Pre-Flight Code Review",
-            cmd=cmd,
-            prompt_stdin=None,
-            prompt_audit=f"native_exec_review (base={base_branch}, commit={commit_sha})",
-            cwd=cwd,
-            model=model,
-            effort=effort,
-            sandbox_label="danger-full-access" if full else "read-only",
-            timeout_sec=timeout_sec,
-            tmpdir=tmp,
-            last_msg_path=last_msg,
-            context_args=args,
-            audit_extra={"mode": "native_exec_review"},
-        )
-        # A failed native review is never silently re-run with a second budget.
+    if (commit or base) and not is_git:
+        return "Git target supplied outside a repository.", True
+    target = (
+        f"commit `{commit}` (git show, inspect its resulting code)" if commit else
+        f"diff against `{base}` including uncommitted changes" if base else
+        "staged, unstaged and relevant untracked experiment code (git status and git diff HEAD)" if is_git else
+        f"specified experiment files under `{cwd}`"
+    )
+    if purpose == "alignment":
+        prompt = f"Independently check equations against {target}. Cite mappings and discrepancies.\n{focus}"
+        job, wait_sec = _start_advice(args, cwd, prompt, review={"purpose": purpose})
         return await_job_with_progress(job, wait_sec, progress_token)
+    if purpose != "launch":
+        return "Expected purpose launch or alignment.", True
 
-    scope_desc = (
-        f"commit `{commit_sha}` (`git show {commit_sha}`)"
-        if commit_sha and is_git
-        else f"diff against `{base_branch}` (`git diff {base_branch}...HEAD` and uncommitted changes)"
-        if base_branch and is_git
-        else "uncommitted changes (`git status` and `git diff HEAD`) plus untracked experiment scripts"
-        if is_git
-        else f"all experiment code and scripts inside `{cwd}`"
-    )
-    review_prompt = (
-        f"Perform a rigorous, independent pre-flight code & experiment review of {scope_desc}.\n"
-        "Specifically check for:\n"
-        "1. Train/val/test data leakage, speaker/utterance overlap, or label/metric calculation bugs;\n"
-        "2. Silent broadcasting/shape bugs, NaN/Inf numerical instabilities, gradient accumulation or DDP sync bugs;\n"
-        "3. File path hazards (overwriting checkpoints, touching frozen raw data, writing outside isolated workspace, or offline compute-node network calls without `HF_HUB_OFFLINE=1`);\n"
-        "4. Resource/GPU bounds compliance (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES`, `/dev/shm` scratch cleanup on Slurm).\n"
-    )
-    if focus_prompt:
-        review_prompt += f"\nAdditional review focus:\n{focus_prompt}\n"
-    review_prompt += "\nClassify findings into `[BLOCKER]`, `[MAJOR]`, `[MINOR]`, or state `NO_BLOCKERS` with evidence."
-
-    return handle_astra_consult(
-        {
-            **{key: args[key] for key in windows.FIELDS if key in args},
-            "prompt": review_prompt,
-            "cwd": str(cwd),
-            "model": model,
-            "reasoning_effort": effort,
-            "timeout_sec": timeout_sec,
-            "background": args.get("background", False),
-            "wait_sec": args.get("wait_sec"),
-        },
-        progress_token=progress_token,
-    )
+    key = str(args.get("review_id") or "").strip() or "default"
+    changes = str(args.get("changes") or "").strip()
+    project = runtime.project_root(cwd)
+    goal = read(control_path(project, GOAL), {})
+    owner, _ = runtime.client_scope()
+    scope = digest([owner, str(cwd), version(goal), goal.get("conversation_id"), key])
+    # Serialize only lookup + submission. Waiting must not hold up unrelated work.
+    with exclusive(preflight.lock_path(scope)):
+        prior = preflight.previous(scope, runtime.observed)
+        if prior:
+            job_id = prior["job_id"]
+            if prior["state"] != "SUCCEEDED":
+                return f"No duplicate submission. Inspect astra_wait(job_id='{job_id}') before retrying.", False
+            previous_status = preflight.verdict(prior)
+            if prior["preflight"] == "recheck" or previous_status == "NO_BLOCKERS":
+                return (f"Review closed for this launch. No new assessment or authorization. "
+                        f"Previous result {previous_status} in {job_id}. "
+                        "Carbon must resolve material risks with targeted tests or defer. "
+                        "Use a new review_id only for a materially different experiment."), False
+            if not changes:
+                return (f"No new assessment. Read {job_id}. Supply changes and focused evidence only "
+                        "if local verification cannot settle the finding."), False
+        elif changes:
+            return "No initial review for this review_id and goal. Submit the actual launch scope first.", True
+        review = dict(review_scope=scope, review_id=key, preflight="recheck" if prior else "launch",
+                      previous_review=prior["job_id"] if prior else None)
+        options = {**args, "output_schema": preflight.SCHEMA}
+        prompt = preflight.prompt(target, focus, prior, changes)
+        job, wait_sec = _start_advice(options, cwd, prompt, review=review)
+    return await_job_with_progress(job, wait_sec, progress_token)
 
 
 def handle_astra_wait(args: dict[str, Any], progress_token: Any = None) -> tuple[str, bool]:
@@ -844,7 +812,7 @@ _EFFORT_SCHEMA = {
     "enum": VALID_EFFORTS,
     "default": DEFAULT_EFFORT,
     "description": (
-        "Use ultra for analysis, competing hypotheses and reviews, high for small checks. "
+        "Use ultra for analysis, implementation, initial reviews and targeted rechecks. "
         "Choose persistent only for multi-step work with a concrete test and stopping rule. "
         "Persistent always returns a job_id immediately. Poll astra_wait with that ID."
     ),
@@ -974,8 +942,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "astra_review",
         "description": (
-            f"Run an independent pre-flight Code & Experiment Review by {DEFAULT_MODEL} (default effort=`{DEFAULT_EFFORT}`) "
-            "before launching long/cross-node/Slurm GPU training or finalizing results."
+            f"Review one planned launch independently with {DEFAULT_MODEL}. Use a stable review_id across fixes. "
+            "One initial review and at most one targeted recheck with changes. "
+            "Verify issues locally, never iterate on optional notes. Use purpose=alignment for equation mapping."
         ),
         "inputSchema": {
             "type": "object",
@@ -994,7 +963,16 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
                 "focus_prompt": {
                     "type": "string",
-                    "description": "Optional custom review focus or domain-specific invariants to verify.",
+                    "description": "Intended command, configuration, data boundary, key invariants and existing tests.",
+                },
+                "purpose": {"type": "string", "enum": ["launch", "alignment"], "default": "launch"},
+                "review_id": {
+                    "type": "string",
+                    "description": "Stable launch name across commits, e.g. ablation-wave-1. Omission shares one default per worktree and goal.",
+                },
+                "changes": {
+                    "type": "string",
+                    "description": "Recheck only. Summarize material fixes, affected files and targeted test evidence.",
                 },
                 **windows.FIELDS,
                 "reasoning_effort": _EFFORT_SCHEMA,
@@ -1140,7 +1118,9 @@ def record_loaded_server():
         goal = read(control_path(project, GOAL), {})
         receipt = dict(release=VERSION, pid=os.getpid(), client=parent, model=DEFAULT_MODEL,
                        effort=DEFAULT_EFFORT, loaded=now(), cwd=str(project), mode=mode(project, goal))
-        receipt.update(autonomous_tools=autonomous_tools(),cycle_enabled="astra_cycle" in TOOL_HANDLERS, context_policy=windows.policy(runtime.project_root(project)),
+        review_fields = next(t["inputSchema"]["properties"] for t in TOOLS_SCHEMA if t["name"] == "astra_review")
+        receipt.update(review_fields=sorted(review_fields), reasoning_efforts=review_fields["reasoning_effort"]["enum"],
+                       autonomous_tools=autonomous_tools(),cycle_enabled="astra_cycle" in TOOL_HANDLERS, context_policy=windows.policy(runtime.project_root(project)),
                        context_limits=windows.limits(DEFAULT_MODEL),
                        context_tools=[t["name"] for t in TOOLS_SCHEMA if "context_profile" in t["inputSchema"]["properties"]])
         save(private_root() / "servers" / f"{parent}.json", receipt)

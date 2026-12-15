@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ar_config import control_path, HUB_ROOT, get_runtime_profile, project_path
 
-VERSION = "3.6.1"
+VERSION = "3.7.0"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"

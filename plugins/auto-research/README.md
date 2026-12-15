@@ -10,7 +10,7 @@
 | `astra_consult` | 分析指定证据、实验方案或故障。 |
 | `astra_code` | 在独立 Git 工作树实现并测试有明确边界的改动。 |
 | `astra_resume` | 用 `thread_id` 续接同项目、同目标的可用线程。 |
-| `astra_review` | 审查代码、提交或分支差异。 |
+| `astra_review` | 多卡、长时或跨节点训练前按 `review_id` 独立审查，必要时带 `changes` 定向复审一次。公式核对用 `purpose="alignment"`。 |
 | `astra_wait` | 用 `job_id` 查询进度或收取后台结果。 |
 
 本分支默认允许 Codex 以当前用户权限执行命令、读写文件和联网，无需逐次审批。仅在可信的单人账号使用。多人共用账号时，首次运行前将系统仓库的 `config/autonomy.local.json` 设为 `{"full_access":false}`。独立盲评仍只读。实验投递、合并与登记由主控负责。

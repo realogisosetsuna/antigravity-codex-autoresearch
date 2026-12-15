@@ -301,5 +301,5 @@ def finish(state, usage):
             thread_file(state["owner"], state["project"], thread),
             dict(window=pinned, history_tokens=plan.get("history_tokens"), model=state["model"],
                  research_role=state.get("research_role"), goal_revision=state.get("goal_revision"),
-                 sandbox_mode=state.get("sandbox_mode")),
+                 sandbox_mode=state.get("sandbox_mode"), preflight=state.get("preflight")),
         )
