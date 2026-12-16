@@ -356,25 +356,39 @@ class RuntimeProfile:
                 return w
             raise FileNotFoundError("Cannot locate executable `codex` binary.")
 
-        # Stage native ELF binary (not JS wrapper) onto node-local ext4 to avoid Lustre OST read stalls
+        # Stage native ELF binary (and companion vendor helpers like `codex-code-mode-host`, `rg`, `bwrap`)
+        # onto node-local ext4 to avoid Lustre OST read stalls without breaking relative helper lookup.
         if self.stage_codex_binary and found_src.name == "codex":
             try:
                 with found_src.open("rb") as fh:
                     magic = fh.read(4)
                 if magic == b"\x7fELF":
-                    local_dir = self.ensure_node_local_dir() / "bin"
+                    node_base = self.ensure_node_local_dir()
+                    local_dir = node_base / "bin"
                     local_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+                    def _stage_exec(src_file: Path, dst_file: Path, meta_path: Path) -> None:
+                        st_f = src_file.stat()
+                        w_meta = {"src": str(src_file), "size": st_f.st_size, "mtime_ns": st_f.st_mtime_ns}
+                        if not dst_file.is_file() or _read_json_if_exists(meta_path) != w_meta:
+                            dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            tmp_b = dst_file.parent / f".{dst_file.name}.tmp.{os.getpid()}"
+                            shutil.copy2(src_file, tmp_b)
+                            os.chmod(tmp_b, 0o700)
+                            os.replace(tmp_b, dst_file)
+                            meta_path.write_text(json.dumps(w_meta), encoding="utf-8")
+
                     staged = local_dir / "codex"
-                    meta_file = local_dir / "codex.meta.json"
-                    st = found_src.stat()
-                    want_meta = {"src": str(found_src), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-                    cur_meta = _read_json_if_exists(meta_file)
-                    if not staged.is_file() or cur_meta != want_meta:
-                        tmp_bin = local_dir / f".codex.tmp.{os.getpid()}"
-                        shutil.copy2(found_src, tmp_bin)
-                        os.chmod(tmp_bin, 0o700)
-                        os.replace(tmp_bin, staged)
-                        meta_file.write_text(json.dumps(want_meta), encoding="utf-8")
+                    _stage_exec(found_src, staged, local_dir / "codex.meta.json")
+                    for sib in found_src.parent.iterdir():
+                        if sib.name != "codex" and sib.is_file() and os.access(sib, os.X_OK):
+                            _stage_exec(sib, local_dir / sib.name, local_dir / f"{sib.name}.meta.json")
+                    vendor_arch = found_src.parent.parent
+                    for rel_sub in ("codex-path/rg", "codex-resources/bwrap"):
+                        aux_src = vendor_arch / rel_sub
+                        if aux_src.is_file() and os.access(aux_src, os.X_OK):
+                            aux_dst = node_base / rel_sub
+                            _stage_exec(aux_src, aux_dst, aux_dst.with_name(f"{aux_dst.name}.meta.json"))
                     return str(staged)
             except Exception:
                 pass
@@ -434,6 +448,13 @@ class RuntimeProfile:
             str(self.personal_bin_dir),
             str(self.workspace_root / "codex-npm" / "bin"),
         ]
+        if self.stage_codex_binary:
+            staged_bin = self.node_local_dir / "bin"
+            if staged_bin.is_dir():
+                prepend_dirs.insert(0, str(staged_bin))
+            staged_rg = self.node_local_dir / "codex-path"
+            if staged_rg.is_dir():
+                prepend_dirs.append(str(staged_rg))
         aris_bin = self.workspace_root / ".isolated-codex" / "home" / "envs" / "aris-toolchain" / "bin"
         if aris_bin.is_dir():
             prepend_dirs.append(str(aris_bin))
