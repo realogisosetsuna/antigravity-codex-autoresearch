@@ -123,9 +123,7 @@ def inspect_job(root, cfg):
         if cfg.get("job_id") and cfg["job_id"] != row["job_id"]:
             raise ValueError("Job ID does not match PID record")
         if row["state"] == "RUNNING":
-            if identity(row["supervisor"][0]) != row["supervisor"] or (
-                row["process"] and identity(pid) != row["process"]
-            ):
+            if identity(row["supervisor"][0]) != row["supervisor"]:
                 row["state"] = "LOST"
             elif time.time() - row["heartbeat"] > 45:
                 row["state"] = "UNCONFIRMED"

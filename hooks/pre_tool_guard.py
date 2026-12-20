@@ -199,8 +199,9 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                     or "--all" in flags or not (devices or count)):
                 return {
                     "decision": "deny",
-                    "reason": "Use acquire --consumer auto_research --count 1, then watch "
-                              "--consumer auto_research --gpus <IDs> only after all users finish.",
+                    "reason": "Use acquire --consumer auto_research --count 1 (or --gpus <IDs>), "
+                              "prepare-use --consumer auto_research --gpus <IDs>, and watch "
+                              "--consumer auto_research --gpus <IDs> only after all tasks finish.",
                 }
 
     # 2. Gate Slurm commands with explicit confirmation

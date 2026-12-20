@@ -166,27 +166,61 @@ def budget(t, e, g):
     )
 
 
-def trial_by_id(p, exp_id, revision):
+def trial_by_id(p, exp_id, revision=None):
+    from ar_config import HUB_ROOT
+
+    p = p.resolve()
     _, rows = parse_ledger(p / LEDGER)
     found = [r for r in rows if r["exp_id"] == exp_id]
     require(len(found) == 1, "need a unique ledger record")
     row = found[0]
-    matches = [
+    candidates = [
         a
-        for path in (state_dir(p) / "attempts").glob("*.json")
-        if (a := read(path)).get("goal") == revision
-        and a.get("experiment", {}).get("exp_id") == exp_id
+        for path in sorted((state_dir(p) / "attempts").glob("*.json"))
+        if (a := read(path, {})).get("experiment", {}).get("exp_id") == exp_id
+        and all(row.get(k) == v for k, v in a.get("experiment", {}).items())
     ]
+    exact = [a for a in candidates if revision and a.get("goal") == revision]
+    pool = exact or candidates
+    if pool:
+        unique = []
+        seen_sigs = set()
+        for a in pool:
+            sig = digest([a.get("experiment"), a.get("files", {}), a.get("seed")])
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                unique.append(a)
+        if len(unique) > 1:
+            canonical = [a for a in unique if a.get("run_id") == exp_id]
+            if len(canonical) == 1:
+                unique = canonical
+        require(len(unique) == 1, "stale or unregistered trial")
+        match = unique[0]
+        require(
+            all(fingerprint(p / k) == v for k, v in match.get("files", {}).items()),
+            "trial artifact changed",
+        )
+        return row, match
+
+    pinned = [
+        spec
+        for spec in read(HUB_ROOT / "config/evidence.local.json", {}).get(str(p), [])
+        if spec.get("exp_id") == exp_id and spec.get("file") and spec.get("sha256")
+    ]
+    require(bool(pinned), "stale or unregistered trial")
+    files = {spec["file"]: spec["sha256"] for spec in pinned}
+    seeds = {str(spec["seed"]) for spec in pinned if spec.get("seed") is not None}
+    require(len(seeds) <= 1, "conflicting seeds in registered evidence")
     require(
-        len(matches) == 1
-        and all(row.get(k) == v for k, v in matches[0]["experiment"].items()),
-        "stale or unregistered trial",
-    )
-    require(
-        all(fingerprint(p / k) == v for k, v in matches[0].get("files", {}).items()),
+        all(fingerprint(p / k) == v for k, v in files.items()),
         "trial artifact changed",
     )
-    return row, matches[0]
+    return row, dict(
+        experiment={k: v for k, v in row.items() if k != "timestamp"},
+        files=files,
+        seed=next(iter(seeds), None),
+        source="evidence.local.json",
+    )
 
 
 def winners(p, e):

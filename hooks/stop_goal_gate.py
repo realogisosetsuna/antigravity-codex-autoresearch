@@ -94,7 +94,7 @@ def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
     from research_cycle import notify
     from hypothesis_ctl import control
 
-    notice = notify(p)
+    notice = notify(p, submit=False)
     action = (
         control(p)["action"] if (p / "HYPOTHESIS_TREE.json").exists() else "inspect"
     )
@@ -115,7 +115,11 @@ def main() -> int:
         if not raw.strip():
             sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
             return 0
-        payload: dict[str, Any] = json.loads(raw)
+        try:
+            payload: dict[str, Any] = json.loads(raw)
+        except Exception:
+            sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
+            return 0
         term_reason = str(payload.get("terminationReason") or "")
         cont_active = bool(payload.get("continuationActive", False))
 
@@ -145,7 +149,7 @@ def main() -> int:
         sys.stdout.flush()
         return 0
     except Exception as exc:
-        log_event("error_check", type(exc).__name__)
+        log_event("error_check", f"{type(exc).__name__}: {exc}")
         sys.stdout.write(
             json.dumps(
                 {

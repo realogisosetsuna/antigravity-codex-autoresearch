@@ -149,3 +149,50 @@ class Scheduler(unittest.TestCase):
             self.assertEqual(
                 submit.call_args.args[0]["enable_network"], h.astra.autonomous_tools()
             )
+
+    def test_cross_phase_goal_update_preserves_registered_trials(self):
+        import subprocess
+
+        art = self.p / "runs" / "m.json"
+        art.parent.mkdir(parents=True, exist_ok=True)
+        art.write_text('{"score": 0.91}\n')
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/log_experiment.py"),
+                "--project-dir",
+                str(self.p),
+                "--exp-id",
+                "exp_phase1",
+                "--tier",
+                "baseline_full",
+                "--hypothesis",
+                "Phase 1 anchor",
+                "--metric",
+                "score=0.91",
+                "--decision",
+                "baseline",
+                "--seed",
+                "42",
+                "--evidence-file",
+                "runs/m.json",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        # Advance RESEARCH_GOAL.json to a new phase/version + enable peer review gate
+        updated_goal = dict(
+            self.g,
+            goal_version=2,
+            current_phase="Phase 2 Paper & Ablation",
+            quality_gates={"require_peer_review": True},
+        )
+        h.save(self.p / h.GOAL, updated_goal)
+        row, attempt = h.trial_by_id(self.p, "exp_phase1", h.version(updated_goal))
+        self.assertEqual(row["exp_id"], "exp_phase1")
+        self.assertEqual(attempt["seed"], "42")
+
+        # Tampering with artifact on disk must still be rejected
+        art.write_text('{"score": 0.99}\n')
+        with self.assertRaisesRegex(ValueError, "artifact changed"):
+            h.trial_by_id(self.p, "exp_phase1", h.version(updated_goal))

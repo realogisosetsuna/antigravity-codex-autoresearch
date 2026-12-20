@@ -69,7 +69,6 @@ def repair(p, exp_id, parent_id, apply=None):
         goal = read(p / GOAL)
         require(
             not goal.get("completed")
-            and record["goal"] == version(goal)
             and record["experiment"] == {k: trial[k] for k in header[1:]},
             "attempt or goal mismatch",
         )

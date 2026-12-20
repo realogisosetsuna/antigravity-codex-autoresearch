@@ -49,6 +49,14 @@ if message=="delayed":time.sleep(1.4)
 print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"partial"}}))
 if message=="fail":sys.exit(1)
 if message=="empty":sys.exit(0)
+if message=="tamper_lock":
+    pathlib.Path("locked_eval.py").write_text("tampered")
+if message=="check_env":
+    import os
+    scratch = pathlib.Path(os.environ["ASTRA_SCRATCH_DIR"])
+    assert scratch.is_dir()
+    (scratch / "probe.txt").write_text("ok")
+    message = f"CUDA={os.environ.get('CUDA_VISIBLE_DEVICES','UNSET')};SCRATCH=OK"
 pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("FINAL "+message)
 print(json.dumps({"type":"turn.completed"}))
 """
@@ -250,3 +258,52 @@ class RuntimeTests(unittest.TestCase):
         text, error = m.await_job_with_progress(job, 5)
         self.assertTrue(error)
         self.assertIn("TIMEOUT", text)
+
+    def test_gpu_shield_scratch_and_eval_lock_integrity_guard(self):
+        text, err = self.rpc("astra_consult", cwd=str(self.p), prompt="check_env")
+        self.assertFalse(err, text)
+        self.assertIn("FINAL CUDA=;SCRATCH=OK", text)
+
+        locked = self.p / "locked_eval.py"
+        locked.write_text("clean\n")
+        rt.save(
+            self.p / "EVAL_PROTOCOL.lock.json",
+            {"active": True, "locked_files": {"locked_eval.py": "sha"}},
+        )
+        text2, err2 = self.rpc("astra_consult", cwd=str(self.p), prompt="tamper_lock")
+        self.assertTrue(err2, text2)
+        self.assertIn("integrity_violation", text2)
+        self.assertIn("Protected control/eval-lock file modified", text2)
+
+    def test_hub_root_cwd_scoping_and_reconnect_latest(self):
+        from research_state import GOAL, LEDGER
+
+        sub = self.p / "projects" / "sub"
+        other = self.p / "projects" / "other"
+        sub.mkdir(parents=True)
+        other.mkdir(parents=True)
+        rt.save(sub / GOAL, {"active": True, "goal_version": 1, "objective": "sub"})
+        rt.save(other / GOAL, {"active": True, "goal_version": 1, "objective": "other"})
+        (sub / LEDGER).write_text((ROOT / "templates" / LEDGER).read_text())
+        rt.save(sub / "HYPOTHESIS_TREE.json", json.loads((ROOT / "templates/HYPOTHESIS_TREE.json").read_text()))
+
+        with patch.object(rt, "client_scope", return_value=(str(self.p), {"pid": 1})):
+            cyc_txt, cyc_err = m.handle_astra_cycle({"cwd": str(sub)})
+            self.assertFalse(cyc_err, cyc_txt)
+            self.assertEqual(json.loads(cyc_txt)["release"], rt.VERSION)
+
+        job = self.submit("delayed")
+        # Simulate project job recorded under sub while reconnected client has a new PID at workspace root
+        st_path = rt.private_root() / "jobs" / job / "state.json"
+        st = json.loads(st_path.read_text())
+        st["project"] = str(sub)
+        st["owner"] = str(sub)
+        rt.save(st_path, st)
+
+        with patch.object(rt, "client_scope", return_value=(str(self.p), {"pid": 999999})):
+            w_txt, w_err = m.handle_astra_wait({"job_id": "latest", "cwd": str(sub), "wait_sec": 8})
+            self.assertFalse(w_err, w_txt)
+            self.assertIn("FINAL delayed", w_txt)
+            # Must not leak sub's job when querying sibling project `other`
+            o_txt, o_err = m.handle_astra_wait({"job_id": "latest", "cwd": str(other)})
+            self.assertTrue(o_err, o_txt)

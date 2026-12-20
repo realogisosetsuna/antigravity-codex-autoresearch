@@ -10,11 +10,12 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from ar_config import HUB_ROOT
 
-VERSION = "3.7.0"
+VERSION = "3.7.1"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"
@@ -312,16 +313,21 @@ def snapshot(project, record=False, decision=None):
                 result.append(None)
         return result
 
-    initial = stamps()
-    if goal != read(project / GOAL):
-        raise RuntimeError("goal changed during inspection")
-    ledger = ledger_info(project)
-    audit = read(project / AUDIT, {})
-    problems = issues(project, goal, ledger, audit)
-    if not goal.get("completed") and goal.get("completed_at"):
-        problems.append("previous completion metadata retained")
-    if initial != stamps():
-        raise RuntimeError("snapshot changed during inspection")
+    for attempt in range(3):
+        initial = stamps()
+        goal = read(project / GOAL)
+        if not isinstance(goal, dict):
+            raise ValueError("goal unavailable")
+        ledger = ledger_info(project)
+        audit = read(project / AUDIT, {})
+        problems = issues(project, goal, ledger, audit)
+        if not goal.get("completed") and goal.get("completed_at"):
+            problems.append("previous completion metadata retained")
+        if initial == stamps() and goal == read(project / GOAL):
+            break
+        if attempt == 2:
+            raise RuntimeError("snapshot changed during inspection")
+        time.sleep(0.04)
     revision = version(goal)
     report = dict(
         release=VERSION,

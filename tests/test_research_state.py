@@ -112,3 +112,24 @@ class ResearchStateTests(unittest.TestCase):
         self.cli("integrity_audit",rc=2)
         self.cli("integrity_audit","--repro-cmd","true")
         self.assertIsNone(gate.evaluate_goal(self.goal))
+
+    def test_stop_gate_is_side_effect_free_on_active_collaboration(self):
+        active_goal = dict(
+            self.cfg,
+            completed=False,
+            conversation_id="owner",
+            codex_collaboration=True,
+        )
+        state.save(self.goal, active_goal)
+        self.cli("log_experiment", *self.cmd)
+        collab_file = state.state_dir(self.p) / "collaboration.json"
+        # Reset any collaboration file created by log_experiment's own notify()
+        if collab_file.exists():
+            collab_file.unlink()
+        batch_file = state.state_dir(self.p) / "batch.json"
+        if batch_file.exists():
+            batch_file.unlink()
+        msg = gate.evaluate_goal(self.goal, "owner")
+        self.assertIn("Auto Research v3", msg)
+        self.assertFalse(collab_file.exists())
+        self.assertFalse(batch_file.exists())
