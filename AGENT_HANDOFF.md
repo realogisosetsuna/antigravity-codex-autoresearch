@@ -16,26 +16,31 @@ python3 scripts/project_doctor.py --project-dir "$P"
 python3 scripts/session_handoff.py status --project-dir "$P"
 ```
 
-### 2. 主控会话代际交接（消除长上下文降智）
+### 2. 主控会话代际交接（仅在 `/goal` 长跑达阈值或手动指定时触发，全程默认中文）
 
-当主控会话交互过久（`context_health.zone` 进入 `yellow` ≥60 MB 或 `red` ≥110 MB）或完成阶段里程碑时，使用三层记忆代际交接将上下文重置回 `<3%`，同时无损继承在途 GPU 作业、Broker 持卡、Astra 线程、负结果禁区与 `standing_directives` 常驻指令：
+为避免频繁换代造成溯源碎片化，**常规交互会话（未启用 `/goal`）绝不会自动换代**；自动换代仅在以下条件**同时满足**时才允许触发：
+1. 当前会话已明确开启 **`/goal` 长期无人值守模式**（或在 `RESEARCH_GOAL.json` 中显式设置 `"unattended_goal_mode": true` / `"auto_handoff_mb"`）；
+2. 当前代际**至少已连续运行满 `12 小时` 冷却期**（除非轨迹体积突破 `220 MB` 紧急上限）；
+3. 真实上下文进入红线区（JSONL 轨迹 `≥ 140 MB`、JSONL 步数 `≥ 6,500 步`、或连续 3 轮模型实时上下文 `≥ 820,000 tokens`）。
 
-- **方式 A1：会话内一句话全自动自我交接（推荐在 `tmux` 活跃会话内直接使用）**
-  在 `tmux` 会话（如 `ar-conpt`）里直接让当前主控执行 `rotate-tmux`（会自动总结战术备忘、写入 `HANDOFF_CURRENT.md`、归档旧会话并在 3 秒后原地切换当前 `tmux` 窗格到全新一代会话自动 `claim` 接班）：
+所有交接胶囊 `HANDOFF_CURRENT.md`、新一代冷启动引导词与会话归档标题（`[第N代-已归档]` / `[第N+1代-当前主控]`）均**原生使用中文**，确保新一代会话开局即默认使用中文汇报交互：
+
+- **方式 A1：用户手动要求会话内立即自我交接（需显式加 `--manual`）**
+  在 `tmux` 会话（如 `ar-conpt`）里当您本人希望立即换代时，让主控执行带 `--manual` 的 `rotate-tmux`：
   ```bash
-  python3 scripts/session_handoff.py rotate-tmux --project-dir "$P" \
+  python3 scripts/session_handoff.py rotate-tmux --manual --project-dir "$P" \
     --tmux-session ar_demo \
     --memo "刚完成 P1 验证，后台 GPU 0,1 正在跑 exp427，接班后等待收割并更新双轨报告" \
     --next-action "检查 exp427 产物并登记 EXPERIMENTS.tsv"
   ```
 
-- **方式 A2：从外部终端一键 `tmux` 原地换代（适合旧会话已卡顿或您不想再给旧会话发消息时）**
+- **方式 A2：从外部终端一键 `tmux` 原地换代**
   ```bash
   agy-research --handoff -P demo -t ar_demo
   ```
 
-- **方式 B：通宵 `/goal` 无人值守 API 自动换代（可选配置）**
-  在项目的 `RESEARCH_GOAL.json` 中设置 `"auto_handoff_mb": 110`（或在 `handoff_policy.auto_relay` 中开启）。主控在跨过红线且处于干净检查点时，会调用 `python3 scripts/session_handoff.py auto-relay --project-dir "$P" --memo "..."`，通过本机 `ConversationService` 自动派生下一代主控并完成原子租约移交；旧代际由 `stop_goal_gate.py` 与 `pre_tool_guard.py` 双重锁定退役，严防双主脑裂。
+- **方式 B：`/goal` 长期无人值守达阈值自动换代**
+  当您通过 `/goal ...` 启动跨天无人值守长跑后，系统在跑满 `12 小时` 且触达红线时才会提示主控在干净检查点执行不带 `--manual` 的 `rotate-tmux`（`tmux` 内）或 `auto-relay`（后台 API），新会话会自动继承 `/goal` 模式与中文交互规范继续推进；8–12 小时以内的单夜任务将全程保持在同一会话内，不再拆分多代。
 
 - **旧会话已退出后的直接接管与历代原始对话检索**
   - 若原会话已被 `/exit` 关闭，在新会话中执行 `python3 scripts/session_handoff.py takeover --project-dir "$P"` 即可一步重建 `HANDOFF_CURRENT.md` 并接管租约。

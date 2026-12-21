@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ar_config import HUB_ROOT
 
-VERSION = "3.8.1"
+VERSION = "3.8.2"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"
@@ -107,11 +107,15 @@ def version(goal):
         "astra_sac_signoff_job_id",
         "manuscript_sha256",
         "session_generation",
+        "generation_started_at",
+        "generation_started_epoch",
         "pending_handoff",
         "handoff_history",
         "standing_directives",
         "handoff_policy",
         "auto_handoff_mb",
+        "auto_handoff",
+        "unattended_goal_mode",
     }
     return digest({k: v for k, v in goal.items() if k not in ignored})
 

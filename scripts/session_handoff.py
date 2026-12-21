@@ -57,11 +57,17 @@ from research_state import (  # noqa: E402
 
 PACKET_FILENAME = "HANDOFF_CURRENT.md"
 MAX_PACKET_CHARS = 23500  # Strictly < ~6,000 tokens (~3% of working window)
-DEFAULT_YELLOW_MB = 60.0
-DEFAULT_RED_MB = 110.0
-DEFAULT_YELLOW_STEPS = 220
-DEFAULT_RED_STEPS = 360
+DEFAULT_YELLOW_MB = 90.0
+DEFAULT_RED_MB = 140.0
+DEFAULT_EMERGENCY_MB = 220.0
+DEFAULT_YELLOW_STEPS = 4500
+DEFAULT_RED_STEPS = 6500
+DEFAULT_YELLOW_TOKENS = 650000
+DEFAULT_RED_TOKENS = 820000
+DEFAULT_MIN_HANDOFF_HOURS = 12.0
 DEFAULT_EXPIRES_SEC = 7200
+
+_GOAL_CMD_PAT = re.compile(r"^\s*(?:<USER_REQUEST>\s*)?/goal\b", re.I)
 
 _SECRET_PAT = re.compile(
     r"(?i)(Bearer\s+\S+|sk-[A-Za-z0-9_-]{14,}|AIza[\w-]{25,}|(?:password|passwd|api[_-]?key|access[_-]?token|csrf[_-]?token)\s*[:=]\s*\S+)"
@@ -94,22 +100,134 @@ def handoff_thresholds(goal: dict[str, Any]) -> dict[str, Any]:
     if type(auto_mb_raw) in (int, float) and auto_mb_raw > 0:
         auto_mb = float(auto_mb_raw)
     red_mb = float(policy.get("red_mb") or auto_mb or DEFAULT_RED_MB)
-    yellow_mb = float(policy.get("yellow_mb") or min(DEFAULT_YELLOW_MB, red_mb * 0.6))
+    yellow_mb = float(policy.get("yellow_mb") or min(DEFAULT_YELLOW_MB, red_mb * 0.65))
+    emergency_mb = float(policy.get("emergency_mb") or max(DEFAULT_EMERGENCY_MB, red_mb * 1.5))
     yellow_steps = int(policy.get("yellow_steps") or DEFAULT_YELLOW_STEPS)
     red_steps = int(policy.get("red_steps") or DEFAULT_RED_STEPS)
+    yellow_tokens = int(policy.get("yellow_tokens") or DEFAULT_YELLOW_TOKENS)
+    red_tokens = int(policy.get("red_tokens") or DEFAULT_RED_TOKENS)
+    min_hours_raw = policy.get("min_handoff_hours")
+    min_handoff_hours = (
+        float(min_hours_raw)
+        if type(min_hours_raw) in (int, float) and min_hours_raw >= 0
+        else DEFAULT_MIN_HANDOFF_HOURS
+    )
     auto_relay = bool(policy.get("auto_relay") or (auto_mb is not None))
     return {
         "yellow_mb": round(yellow_mb, 2),
         "red_mb": round(red_mb, 2),
+        "emergency_mb": round(emergency_mb, 2),
         "yellow_steps": yellow_steps,
         "red_steps": red_steps,
+        "yellow_tokens": yellow_tokens,
+        "red_tokens": red_tokens,
+        "min_handoff_hours": round(min_handoff_hours, 2),
         "auto_relay": auto_relay,
     }
 
 
-def check_context_health(conversation_id: str, goal: dict[str, Any] | None = None) -> dict[str, Any]:
+def _detect_transcript_goal_and_stats(
+    compact: Path, b_compact: int, goal: dict[str, Any], last_user_input: str = ""
+) -> dict[str, Any]:
+    """Scan transcript metadata for /goal activation, generation start time, step count, and live context tokens."""
+    policy = goal.get("handoff_policy") if isinstance(goal.get("handoff_policy"), dict) else {}
+    explicit_disabled = goal.get("auto_handoff") is False or policy.get("enabled") is False
+    goal_active_contract = bool(goal.get("active")) and not bool(goal.get("completed")) and not bool(goal.get("paused"))
+
+    slash_goal_seen = bool(last_user_input and _GOAL_CMD_PAT.search(last_user_input))
+    explicit_unattended = bool(
+        goal.get("unattended_goal_mode") is True
+        or policy.get("auto_relay") is True
+        or (type(goal.get("auto_handoff_mb")) in (int, float) and goal["auto_handoff_mb"] > 0)
+    )
+
+    step_count = 0
+    started_epoch: float | None = None
+    if type(goal.get("generation_started_epoch")) in (int, float) and goal["generation_started_epoch"] > 0:
+        started_epoch = float(goal["generation_started_epoch"])
+    elif isinstance(goal.get("handoff_history"), list) and goal["handoff_history"]:
+        last_ret = str((goal["handoff_history"][-1] or {}).get("retired_at") or "").strip()
+        if last_ret:
+            try:
+                import datetime as dt
+
+                started_epoch = dt.datetime.fromisoformat(last_ret.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+
+    recent_planner_tokens: list[int] = []
+    if compact.is_file():
+        try:
+            with compact.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, ln in enumerate(fh):
+                    if idx == 0 and started_epoch is None:
+                        m_ts = re.search(r'"created_at"\s*:\s*"([^"]+)"', ln)
+                        if m_ts:
+                            try:
+                                import datetime as dt
+
+                                started_epoch = dt.datetime.fromisoformat(
+                                    m_ts.group(1).replace("Z", "+00:00")
+                                ).timestamp()
+                            except ValueError:
+                                pass
+                    if not slash_goal_seen and "/goal" in ln and '"USER_INPUT"' in ln:
+                        try:
+                            rec = json.loads(ln)
+                            if rec.get("type") == "USER_INPUT" and _GOAL_CMD_PAT.search(str(rec.get("content") or "")):
+                                slash_goal_seen = True
+                        except ValueError:
+                            pass
+            # Read bounded tail (last 64 KB) for latest step_index and last 3 PLANNER_RESPONSE live context tokens
+            with compact.open("rb") as fh_b:
+                if b_compact > 65536:
+                    fh_b.seek(b_compact - 65536)
+                tail = fh_b.read().decode("utf-8", errors="ignore")
+            idxs = [int(m.group(1)) for m in re.finditer(r'"step(?:Index|_index)"\s*:\s*(\d+)', tail)]
+            if idxs:
+                step_count = max(idxs) + 1
+            for tail_ln in tail.splitlines():
+                if '"PLANNER_RESPONSE"' in tail_ln and '"input_tokens"' in tail_ln:
+                    try:
+                        rec = json.loads(tail_ln)
+                        if rec.get("type") == "PLANNER_RESPONSE":
+                            tok = int(rec.get("input_tokens") or 0) + int(rec.get("cache_read_tokens") or 0)
+                            if tok > 0:
+                                recent_planner_tokens.append(tok)
+                    except ValueError:
+                        continue
+            if step_count == 0 and b_compact <= 8 * 1024 * 1024:
+                with compact.open("rb") as fh2:
+                    step_count = sum(1 for _ in fh2)
+        except OSError:
+            pass
+
+    sustained_tokens = min(recent_planner_tokens[-3:]) if len(recent_planner_tokens) >= 3 else (
+        recent_planner_tokens[-1] if recent_planner_tokens else 0
+    )
+    age_hours: float | None = None
+    if started_epoch is not None:
+        age_hours = round(max(0.0, (time.time() - started_epoch) / 3600.0), 2)
+
+    goal_mode_active = bool(
+        goal_active_contract and not explicit_disabled and (slash_goal_seen or explicit_unattended)
+    )
+    return {
+        "step_count": step_count,
+        "sustained_context_tokens": sustained_tokens,
+        "latest_context_tokens": recent_planner_tokens[-1] if recent_planner_tokens else 0,
+        "age_hours": age_hours,
+        "slash_goal_detected": slash_goal_seen,
+        "goal_mode_active": goal_mode_active,
+    }
+
+
+def check_context_health(
+    conversation_id: str, goal: dict[str, Any] | None = None, last_user_input: str = ""
+) -> dict[str, Any]:
+    g = goal or {}
     cid = (conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
-    cfg = handoff_thresholds(goal or {})
+    cfg = handoff_thresholds(g)
     if not cid:
         return {
             "conversation_id": "",
@@ -117,30 +235,23 @@ def check_context_health(conversation_id: str, goal: dict[str, Any] | None = Non
             "total_bytes": 0,
             "total_mb": 0.0,
             "step_count": 0,
+            "sustained_context_tokens": 0,
+            "latest_context_tokens": 0,
+            "age_hours": None,
+            "slash_goal_detected": False,
+            "goal_mode_active": False,
+            "cooldown_satisfied": False,
+            "auto_handoff_due": False,
             "zone": "green",
             **cfg,
         }
     compact, full = transcript_paths(cid)
     b_compact = compact.stat().st_size if compact.is_file() else 0
     b_full = full.stat().st_size if full.is_file() else 0
-    # Also include step outputs directory if large, capped safely by quick top-level stat
     brain_dir = app_data_dir() / "brain" / cid
     total_bytes = b_compact + b_full
-    step_count = 0
-    if compact.is_file():
-        try:
-            with compact.open("rb") as fh:
-                if b_compact > 16384:
-                    fh.seek(b_compact - 16384)
-                tail = fh.read().decode("utf-8", errors="ignore")
-            idxs = [int(m.group(1)) for m in re.finditer(r'"step(?:Index|_index)"\s*:\s*(\d+)', tail)]
-            if idxs:
-                step_count = max(idxs)
-            elif b_compact <= 8 * 1024 * 1024:
-                with compact.open("rb") as fh2:
-                    step_count = sum(1 for _ in fh2)
-        except OSError:
-            step_count = 0
+    stats = _detect_transcript_goal_and_stats(compact, b_compact, g, last_user_input)
+    step_count = stats["step_count"]
     steps_dir = brain_dir / ".system_generated" / "steps"
     if step_count == 0 and steps_dir.is_dir():
         try:
@@ -149,12 +260,29 @@ def check_context_health(conversation_id: str, goal: dict[str, Any] | None = Non
         except OSError:
             pass
     total_mb = round(total_bytes / (1024 * 1024), 2)
-    if total_mb >= cfg["red_mb"] or step_count >= cfg["red_steps"]:
+    sustained_tok = stats["sustained_context_tokens"]
+    if (
+        total_mb >= cfg["red_mb"]
+        or step_count >= cfg["red_steps"]
+        or sustained_tok >= cfg["red_tokens"]
+    ):
         zone = "red"
-    elif total_mb >= cfg["yellow_mb"] or step_count >= cfg["yellow_steps"]:
+    elif (
+        total_mb >= cfg["yellow_mb"]
+        or step_count >= cfg["yellow_steps"]
+        or sustained_tok >= cfg["yellow_tokens"]
+    ):
         zone = "yellow"
     else:
         zone = "green"
+
+    age_hours = stats["age_hours"]
+    cooldown_satisfied = (
+        age_hours is None
+        or age_hours >= cfg["min_handoff_hours"]
+        or total_mb >= cfg["emergency_mb"]
+    )
+    auto_handoff_due = bool(stats["goal_mode_active"] and zone == "red" and cooldown_satisfied)
     return {
         "conversation_id": cid,
         "available": compact.is_file() or full.is_file(),
@@ -164,6 +292,13 @@ def check_context_health(conversation_id: str, goal: dict[str, Any] | None = Non
         "total_bytes": total_bytes,
         "total_mb": total_mb,
         "step_count": step_count,
+        "sustained_context_tokens": sustained_tok,
+        "latest_context_tokens": stats["latest_context_tokens"],
+        "age_hours": age_hours,
+        "slash_goal_detected": stats["slash_goal_detected"],
+        "goal_mode_active": stats["goal_mode_active"],
+        "cooldown_satisfied": cooldown_satisfied,
+        "auto_handoff_due": auto_handoff_due,
         "zone": zone,
         **cfg,
     }
@@ -451,85 +586,86 @@ def render_handoff_markdown(capsule: dict[str, Any], token: str) -> str:
     gen_to = capsule["target_generation"]
     from_cid = capsule["from_conversation_id"] or "unclaimed"
     from_transcript, _ = transcript_paths(from_cid) if capsule["from_conversation_id"] else (Path("-"), Path("-"))
+    mode_tag = "`/goal` 长期无人值守模式" if capsule.get("inherit_goal_mode") else "常规交互模式（未开启自动换代）"
 
     lines: list[str] = [
-        f"# Auto Research Master Handoff Capsule — `{ capsule['project_name'] }` (Gen-{gen_from} → Gen-{gen_to})",
+        f"# Auto Research 主控会话交接胶囊 — `{capsule['project_name']}`（第 {gen_from} 代 → 第 {gen_to} 代）",
         "",
-        f"- **Project Dir**: `{proj}`",
-        f"- **Release / Goal Version**: `v{VERSION}` / `goal_version={capsule['goal_version']}` (`revision={capsule['goal_revision'][:16]}`)",
-        f"- **Lease Transfer**: `Gen-{gen_from}` (`{from_cid}`) → `Gen-{gen_to}` (claim token: `{token}`)",
-        f"- **Prepared At**: `{capsule['created_at']}`",
-        f"- **First Action Required**: `python3 {HUB_ROOT}/scripts/session_handoff.py claim --project-dir {shlex.quote(proj)} --token {token}`",
+        f"- **项目目录**：`{proj}`",
+        f"- **系统版本 / 目标版本**：`v{VERSION}` / `goal_version={capsule['goal_version']}` (`revision={capsule['goal_revision'][:16]}`)",
+        f"- **代际租约流转**：`Gen-{gen_from}` (`{from_cid}`) → `Gen-{gen_to}`（认领令牌：`{token}`）",
+        f"- **运行模式**：{mode_tag}",
+        "- **默认交互语言**：**中文**（本会话面向用户的所有回复、进度汇报、阶段总结与交接备忘均须默认使用自然中文，保留标准英文专业术语、指标名与代码标识符）",
+        f"- **胶囊生成时间**：`{capsule['created_at']}`",
+        f"- **接班首条必执行命令**：`python3 {HUB_ROOT}/scripts/session_handoff.py claim --project-dir {shlex.quote(proj)} --token {token}`",
         "",
-        "## 1. Standing Directives & Objective (Cross-Generation Invariants)",
+        "## 1. 常驻最高指令与研究总目标（跨代永久继承）",
         "",
-        f"**Objective**: {scrub_text(capsule['objective'], 1800)}",
+        f"**研究目标（Objective）**：{scrub_text(capsule['objective'], 1800)}",
         "",
-        f"**Current Phase**: `{scrub_text(capsule.get('current_phase') or 'active', 400)}`",
+        f"**当前阶段（Current Phase）**：`{scrub_text(capsule.get('current_phase') or 'active', 400)}`",
     ]
     if capsule.get("approved_queue"):
-        lines.append(f"\n**Approved Queue**: {scrub_text(capsule['approved_queue'], 1400)}")
+        lines.append(f"\n**已批准执行队列（Approved Queue）**：{scrub_text(capsule['approved_queue'], 1400)}")
 
     directives = capsule.get("standing_directives") or []
-    lines.append("\n**Standing Operator Directives (Preserve Across All Generations)**:")
+    lines.append("\n**用户常驻最高指令（Standing Directives — 历代会话必须严格遵守）**：")
     if directives:
         for d in directives:
             lines.append(f"- {scrub_text(d, 400)}")
     else:
-        lines.append("- Use `gpt-6.3-astra` at full `ultra` / `persistent` reasoning depth with autonomous verification & evidence checks.")
-        lines.append("- Respect `EVAL_PROTOCOL.lock.json`, frozen data paths, and `node2` GPU Broker consumer quotas (`auto_research`).")
+        lines.append("- 默认使用自然中文与用户沟通汇报，保留标准英文专业术语与代码标识。")
+        lines.append("- 全程保持 `gpt-6.3-astra` `ultra` / `persistent` 满血推理深度与自主微实验/文献核验。")
+        lines.append("- 严格遵守 `EVAL_PROTOCOL.lock.json` 评估协议锁、冻结数据只读边界及 `node2` GPU Broker 配额规范（`auto_research`）。")
 
-    # Section 2: Tactical Memo
     memo = capsule.get("tactical_memo") or ""
     next_actions = capsule.get("next_actions") or []
-    lines.extend(["", "## 2. Tactical Handoff Memo & Immediate Next Actions", ""])
+    lines.extend(["", "## 2. 上一代主控战术交接备忘与紧邻下一步动作", ""])
     if memo:
         lines.append(scrub_text(memo, 3200))
     else:
-        lines.append("_(Auto-generated checkpoint handoff; follow scheduler state, approved queue, and in-flight jobs below.)_")
+        lines.append("_(由检查点自动生成；请结合下方调度器状态、已批准队列与在途后台任务继续推进。)_")
     if next_actions:
-        lines.append("\n**Immediate Next Actions**:")
+        lines.append("\n**接班后紧邻下一步动作（按序执行）**：")
         for idx, act in enumerate(next_actions, 1):
             lines.append(f"{idx}. {scrub_text(act, 450)}")
 
-    # Section 3: Live Compute & GPU Broker
     comp = capsule["compute"]
     brk = comp["broker"]
-    lines.extend(["", "## 3. Live GPU Jobs & Broker Ownership (Zero-Interruption Continuity)", ""])
+    lines.extend(["", "## 3. 在途 GPU 训练作业与显卡 Broker 归属快照（换代零中断）", ""])
     if brk.get("allocated_auto_research") is not None:
         lines.append(
             f"- **GPU Broker (`{brk.get('host')}`)**: `allocations.auto_research = {brk.get('allocated_auto_research')}` "
-            f"(target quota: `{brk.get('target_quota_auto_research')}`, yield_requests: `{brk.get('yield_requests')}`, standby: `{brk.get('reserved_standby')}`)"
+            f"(目标配额: `{brk.get('target_quota_auto_research')}`, yield_requests: `{brk.get('yield_requests')}`, 备用池: `{brk.get('reserved_standby')}`)"
         )
     run_gpus = comp["running_gpu_jobs"]
     if run_gpus:
-        lines.append("- **ACTIVE / IN-FLIGHT GPU JOBS (Check before launching new compute!)**:")
+        lines.append("- **正在运行的后台 GPU 训练作业（发起新算力前必须先核查，严禁打断！）**：")
         for j in run_gpus:
             lines.append(
                 f"  - `[{j['state']}]` node=`{j['node']}` gpus=`{j['gpus']}` pid=`{j['pid']}` job_id=`{j['job_id']}` log=`{j['log']}` "
-                f"→ verify via `python3 {HUB_ROOT}/scripts/cluster_ctl.py check-job --node {j['node']} --pid {j['pid']} --job-id {j['job_id']} --log {shlex.quote(str(j['log'] or ''))}`"
+                f"→ 巡检命令：`python3 {HUB_ROOT}/scripts/cluster_ctl.py check-job --node {j['node']} --pid {j['pid']} --job-id {j['job_id']} --log {shlex.quote(str(j['log'] or ''))}`"
             )
     else:
-        lines.append("- **Active GPU Jobs**: None currently registered as `RUNNING`.")
+        lines.append("- **在途 GPU 作业**：当前无处于 `RUNNING` 状态的已登记作业。")
     if comp["recent_gpu_jobs"]:
         rec_summary = ", ".join(
             f"{j['node']}:pid={j['pid']}({j['state']})" for j in comp["recent_gpu_jobs"][:3]
         )
-        lines.append(f"- **Recent Completed GPU Jobs**: {rec_summary}")
+        lines.append(f"- **最近已结束 GPU 作业**：{rec_summary}")
 
-    # Section 4: Astra Jobs & Threads
     ast = capsule["astra"]
-    lines.extend(["", "## 4. In-Flight & Resumable Codex Astra State", ""])
+    lines.extend(["", "## 4. 在途与可续接 Codex Astra 协作任务", ""])
     if ast["in_flight"]:
-        lines.append("- **IN-FLIGHT ASTRA JOBS (Recover with `astra_wait`)**:")
+        lines.append("- **正在运行的 Astra 后台任务（请用 `astra_wait` 回收结果，切勿重复投递）**：")
         for j in ast["in_flight"]:
             lines.append(
                 f"  - `{j['job_id']}` (`{j['tool']}` / role=`{j['role']}` / state=`{j['state']}`)"
             )
     else:
-        lines.append("- **In-Flight Astra Jobs**: None.")
+        lines.append("- **在途 Astra 任务**：无。")
     if ast["recent"]:
-        lines.append("- **Recent Completed Astra Jobs / Resumable Threads**:")
+        lines.append("- **最近已完成 Astra 任务 / 可多轮续接线程（`thread_id`）**：")
         for j in ast["recent"]:
             th = f", thread_id=`{j['thread_id']}`" if j.get("thread_id") else ""
             rv = f", review_id=`{j['review_id']}`" if j.get("review_id") else ""
@@ -537,82 +673,88 @@ def render_handoff_markdown(capsule: dict[str, Any], token: str) -> str:
     if ast["latest_cycle"]:
         lc = ast["latest_cycle"]
         lines.append(
-            f"- **Latest `astra_cycle` Record**: job=`{lc.get('job_id')}`, decision=`{lc.get('decision')}`, reason=`{lc.get('reason')}`"
+            f"- **最近一次 `astra_cycle` 记录**：job=`{lc.get('job_id')}`, decision=`{lc.get('decision')}`, reason=`{lc.get('reason')}`"
         )
 
-    # Section 5: Git & Eval Lock
     git_st = capsule["git"]
     el = git_st["eval_lock"]
-    lines.extend(["", "## 5. Repository, Worktrees & Evaluation Lock Integrity", ""])
+    lines.extend(["", "## 5. 代码库、Git Worktree 与评估协议锁完整性", ""])
     lines.append(
-        f"- **Git State**: branch=`{git_st['branch']}` HEAD=`{git_st['head_sha']}` | dirty_files=`{len(git_st['dirty_files'])}` | extra_worktrees=`{len(git_st['extra_worktrees'])}`"
+        f"- **Git 状态**：branch=`{git_st['branch']}` HEAD=`{git_st['head_sha']}` | 未提交文件数=`{len(git_st['dirty_files'])}` | 额外 worktree 数=`{len(git_st['extra_worktrees'])}`"
     )
     if git_st["dirty_files"]:
-        lines.append("  - Uncommitted files: `" + "`, `".join(git_st["dirty_files"][:10]) + "`")
+        lines.append("  - 未提交文件：`" + "`, `".join(git_st["dirty_files"][:10]) + "`")
     if git_st["extra_worktrees"]:
-        lines.append("  - Unmerged/active worktrees: `" + "`, `".join(git_st["extra_worktrees"][:5]) + "`")
+        lines.append("  - 关联 worktree：`" + "`, `".join(git_st["extra_worktrees"][:5]) + "`")
     lines.append(
-        f"- **Eval Protocol Lock (`{LOCK}`)**: present=`{el['present']}`, active=`{el['active']}`, verified=`{el['verified']}`"
+        f"- **评估协议锁 (`{LOCK}`)**：present=`{el['present']}`, active=`{el['active']}`, verified=`{el['verified']}`"
         + (f", issues=`{el['issues']}`" if el.get("issues") else "")
     )
 
-    # Section 6: Scientific Ledger Funnel & Dead-End Firewall
     ldg = capsule["ledger"]
     sch = ldg["scheduler"]
-    lines.extend(["", "## 6. Scientific Ledger Funnel & Dead-End Firewall", ""])
+    lines.extend(["", "## 6. 实验台账漏斗、锚点基线与负结果禁区墙（DEAD-END FIREWALL）", ""])
     lines.append(
-        f"- **Ledger Summary**: `{ldg['total_rows']}` trials (last=`{ldg['last_exp_id']}`) | tiers=`{ldg['by_tier']}` | decisions=`{ldg['by_decision']}`"
+        f"- **台账统计**：共 `{ldg['total_rows']}` 条实验（最新=`{ldg['last_exp_id']}`）| 层级分布=`{ldg['by_tier']}` | 结论分布=`{ldg['by_decision']}`"
     )
     lines.append(
-        f"- **Scheduler (`hypothesis_ctl.py next-wave`)**: action=`{sch.get('action')}`, budget=`{sch.get('budget')}`, confirmed_winners=`{sch.get('winners')}`"
+        f"- **调度器状态 (`hypothesis_ctl.py next-wave`)**：action=`{sch.get('action')}`, budget=`{sch.get('budget')}`, confirmed_winners=`{sch.get('winners')}`"
     )
     if ldg["baselines"]:
-        lines.append("- **Anchor Baselines**:")
+        lines.append("- **核心锚点基线（Baselines）**：")
         for r in ldg["baselines"]:
             lines.append(f"  - `{r['exp_id']}` [`{r['tier']}`]: `{r['primary_metric']}` — {r['hypothesis']}")
     if ldg["winners"]:
-        lines.append("- **Recent Positive / Kept Trials (`keep` / `good`)**:")
+        lines.append("- **近期有效正向实验（`keep` / `good`）**：")
         for r in ldg["winners"][-5:]:
             lines.append(f"  - `{r['exp_id']}` [`{r['tier']}`, parent=`{r['parent_id']}`]: `{r['primary_metric']}` — {r['notes']}")
     if ldg["recent"]:
-        lines.append("- **Latest Ledger Tail**:")
+        lines.append("- **台账最新记录（Recent Tail）**：")
         for r in ldg["recent"][-6:]:
             lines.append(
                 f"  - `{r['exp_id']}` (`{r['decision']}` / `{r['tier']}`): `{r['primary_metric']}` — {r['hypothesis']}"
             )
     if ldg["dead_ends"]:
-        lines.append("- **DEAD-END / NEGATIVE-RESULT FIREWALL (Do NOT re-run these falsified ideas)**:")
+        lines.append("- **负结果与死胡同禁区墙（DEAD-END / NEGATIVE-RESULT FIREWALL — 严禁重复尝试以下已证伪路线）**：")
         for r in ldg["dead_ends"][-8:]:
             lines.append(f"  - `{r['exp_id']}` (`{r['decision']}`): {r['hypothesis']} → {r['notes']}")
 
-    # Section 7: L2 Document Map & L3 Ancestor Transcript Forensics
-    lines.extend(["", "## 7. Knowledge Map (L2 Docs) & Lossless Ancestor Transcripts (L3)", ""])
+    lines.extend(["", "## 7. 核心知识文档导航（L2）与历代原始对话无损检索（L3）", ""])
     for d in capsule["documents"]:
         status_tag = f"{d['bytes']} bytes" if d["exists"] else "MISSING"
         lines.append(f"- `{d['path']}` ({status_tag})")
-    lines.append(f"- **Direct Ancestor Verbatim Transcript (`Gen-{gen_from}`)**: `{from_transcript}`")
+    lines.append(f"- **上一代（`Gen-{gen_from}`）原始逐字对话日志路径**：`{from_transcript}`")
     lines.append(
-        f"- **Forensic Search Across All Ancestor Sessions**: "
-        f"`python3 {HUB_ROOT}/scripts/session_handoff.py search-history --project-dir {shlex.quote(proj)} --query \"<keywords>\"`"
+        f"- **跨代原始对话检索命令（按需查证历史细节，零上下文膨胀）**："
+        f"`python3 {HUB_ROOT}/scripts/session_handoff.py search-history --project-dir {shlex.quote(proj)} --query \"<关键词>\"`"
     )
 
     text = "\n".join(lines) + "\n"
     if len(text) > MAX_PACKET_CHARS:
-        text = text[: MAX_PACKET_CHARS - 120].rsplit("\n", 1)[0] + "\n\n_(Truncated to fit <6k-token hot-working-memory cap; see archived JSON for full lists.)_\n"
+        text = text[: MAX_PACKET_CHARS - 120].rsplit("\n", 1)[0] + "\n\n_(为控制热记忆体积 <6k tokens 已截断尾部，完整数据见 runs/handoffs/ 归档 JSON。)_\n"
     return text
 
 
-def build_bootstrap_prompt(project: Path, token: str, target_gen: int) -> str:
+def build_bootstrap_prompt(
+    project: Path, token: str, target_gen: int, *, inherit_goal_mode: bool = False
+) -> str:
     p_str = str(project.resolve())
+    prefix = "/goal " if inherit_goal_mode else ""
+    mode_instruction = (
+        "当前处于用户已授权的 `/goal` 长期无人值守科研模式：汇报接班确认后，请直接按既定路线图与下一步动作持续自主推进（在未跑满最低 12 小时冷却期且未达 140MB/6500步/820k tokens 红线前，严禁提前再次触发会话交接）。"
+        if inherit_goal_mode
+        else "当前处于常规交互模式（未开启 `/goal` 自动换代）：用中文简明汇报接班确认、在途任务状态与下一步建议；除非用户显式输入 `/goal` 或明确要求交接，严禁自行触发下一次会话交接。"
+    )
     return (
-        f"[Auto Research Generation-{target_gen} Master Handoff]\n"
-        f"You are taking over as the Generation-{target_gen} Master Orchestrator for project `{project.name}` at `{p_str}`.\n"
-        f"Execute these exact onboarding steps in your first turn:\n"
-        f"1. Claim the generation lease atomically:\n"
+        f"{prefix}【Auto Research 第 {target_gen} 代主控会话接班指令】\n"
+        f"你现在正式接任项目 `{project.name}`（项目路径：`{p_str}`）的第 {target_gen} 代主控会话。\n"
+        f"【默认语言要求（最高优先级）】：本会话及后续所有面向用户的回复、进度汇报、阶段总结与文档沟通，**必须默认使用自然、清晰的中文**（专业机器学习/控制/语音术语、代码变量名与实验指标保留英文原名，严禁生硬直译）。\n\n"
+        f"请在本轮依次执行以下接班步骤：\n"
+        f"1. 原子认领第 {target_gen} 代主控租约：\n"
         f"   `python3 {HUB_ROOT}/scripts/session_handoff.py claim --project-dir {shlex.quote(p_str)} --token {token}`\n"
-        f"2. Read `{p_str}/{PACKET_FILENAME}` in full and call `astra_cycle` (with `cwd=\"{p_str}\"`).\n"
-        f"3. Reconcile any active GPU jobs (`cluster_ctl.py check-job`) or in-flight Astra jobs (`astra_wait`) listed in Section 3 & 4 without interrupting running compute.\n"
-        f"4. Report a concise takeover confirmation and immediately proceed with the Immediate Next Actions / active research roadmap."
+        f"2. 完整阅读交接胶囊 `{p_str}/{PACKET_FILENAME}`，并调用 `astra_cycle`（传入 `cwd=\"{p_str}\"`）核对最新分析与调度状态。\n"
+        f"3. 核查交接胶囊第 3、4 节中的在途 GPU 训练作业（`cluster_ctl.py check-job`）或 Astra 任务（`astra_wait`），确保后台训练零中断衔接。\n"
+        f"4. {mode_instruction}"
     )
 
 
@@ -653,7 +795,7 @@ def annotate_generations_best_effort(
             {
                 "conversationId": old_cid,
                 "annotations": {
-                    "title": f"[Gen-{old_gen} Archived] {project_name}",
+                    "title": f"[第{old_gen}代-已归档] {project_name}",
                     "tags": ["auto-research", project_name, f"gen-{old_gen}", "retired-handoff"],
                 },
             },
@@ -665,13 +807,38 @@ def annotate_generations_best_effort(
             {
                 "conversationId": new_cid,
                 "annotations": {
-                    "title": f"[Gen-{new_gen} Active] {project_name}",
+                    "title": f"[第{new_gen}代-当前主控] {project_name}",
                     "tags": ["auto-research", project_name, f"gen-{new_gen}", "active-owner"],
                 },
             },
         )
         out["new_annotated"] = r_new is not None
     return out
+
+
+def _enforce_auto_handoff_eligibility(project: Path, goal: dict[str, Any], manual: bool) -> dict[str, Any]:
+    """Block premature or non-/goal automatic rotations unless explicitly requested by the user (--manual)."""
+    from_cid = str(goal.get("conversation_id") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    health = check_context_health(from_cid, goal)
+    if manual:
+        return health
+    if not health["goal_mode_active"]:
+        raise ValueError(
+            "自动交接已拦截：当前会话未开启 /goal 长期无人值守模式。"
+            "仅在用户启用 /goal 长期目标且达到上下文红线与最低冷却时间后才允许自动交接；"
+            "若本次系用户明确指令要求立即交接，请在命令中添加 --manual（或在终端执行 agy-research --handoff）。"
+        )
+    if not health["auto_handoff_due"]:
+        cur_gen = int(goal.get("session_generation") or 1)
+        raise ValueError(
+            f"自动交接已拦截：当前第 {cur_gen} 代会话尚未达到换代阈值或最低冷却间隔"
+            f"（轨迹={health['total_mb']}MB/红线{health['red_mb']}MB, "
+            f"步数={health['step_count']}/红线{health['red_steps']}, "
+            f"持续上下文={health['sustained_context_tokens']}/红线{health['red_tokens']}, "
+            f"已运行={health['age_hours']}h/最低冷却{health['min_handoff_hours']}h）。"
+            "请继续在当前会话推进任务，严禁频繁换代；若系用户本人明确要求立即换代，请添加 --manual。"
+        )
+    return health
 
 
 def prepare_handoff(
@@ -682,6 +849,7 @@ def prepare_handoff(
     directives: list[str] | None = None,
     allow_dirty: bool = True,
     allow_reuse_pending: bool = False,
+    inherit_goal_mode: bool = False,
     expires_sec: int = DEFAULT_EXPIRES_SEC,
 ) -> dict[str, Any]:
     p = project.resolve()
@@ -712,15 +880,19 @@ def prepare_handoff(
                 and (p / PACKET_FILENAME).is_file()
             ):
                 target_gen = int(pending.get("target_generation") or (int(g.get("session_generation") or 1) + 1))
+                inh_goal = bool(pending.get("inherit_goal_mode", inherit_goal_mode))
                 return {
                     "ok": True,
                     "reused_pending": True,
                     "project": str(p),
                     "from_generation": pending.get("from_generation"),
                     "target_generation": target_gen,
+                    "inherit_goal_mode": inh_goal,
                     "token": pending["token"],
                     "packet_path": str(p / PACKET_FILENAME),
-                    "bootstrap_prompt": build_bootstrap_prompt(p, pending["token"], target_gen),
+                    "bootstrap_prompt": build_bootstrap_prompt(
+                        p, pending["token"], target_gen, inherit_goal_mode=inh_goal
+                    ),
                 }
 
         existing_dirs = list(g.get("standing_directives") or [])
@@ -736,7 +908,7 @@ def prepare_handoff(
         created_at = now()
 
         capsule = {
-            "schema_version": "3.8",
+            "schema_version": "3.8.2",
             "project": str(p),
             "project_name": g.get("project") or p.name,
             "goal_version": g.get("goal_version", 1),
@@ -744,6 +916,7 @@ def prepare_handoff(
             "from_generation": cur_gen,
             "target_generation": target_gen,
             "from_conversation_id": from_cid,
+            "inherit_goal_mode": bool(inherit_goal_mode),
             "created_at": created_at,
             "objective": g.get("objective", ""),
             "current_phase": g.get("current_phase", ""),
@@ -781,6 +954,7 @@ def prepare_handoff(
             "from_conversation_id": from_cid,
             "from_generation": cur_gen,
             "target_generation": target_gen,
+            "inherit_goal_mode": bool(inherit_goal_mode),
             "packet_path": PACKET_FILENAME,
             "archive_md": f"runs/handoffs/{arch_md.name}",
             "archive_json": f"runs/handoffs/{arch_json.name}",
@@ -799,6 +973,7 @@ def prepare_handoff(
         "from_generation": cur_gen,
         "target_generation": target_gen,
         "from_conversation_id": from_cid,
+        "inherit_goal_mode": bool(inherit_goal_mode),
         "token": token,
         "packet_path": str(p / PACKET_FILENAME),
         "packet_chars": len(md_text),
@@ -806,7 +981,9 @@ def prepare_handoff(
         "archive_json": str(arch_json),
         "running_gpu_jobs": len(capsule["compute"]["running_gpu_jobs"]),
         "in_flight_astra_jobs": len(capsule["astra"]["in_flight"]),
-        "bootstrap_prompt": build_bootstrap_prompt(p, token, target_gen),
+        "bootstrap_prompt": build_bootstrap_prompt(
+            p, token, target_gen, inherit_goal_mode=bool(inherit_goal_mode)
+        ),
     }
 
 
@@ -878,6 +1055,8 @@ def claim_handoff(
         g["handoff_history"] = history
         g["conversation_id"] = new_cid
         g["session_generation"] = target_gen
+        g["generation_started_at"] = now()
+        g["generation_started_epoch"] = round(time.time(), 2)
         g.pop("pending_handoff", None)
         save(goal_file, g)
 
@@ -965,9 +1144,14 @@ def rotate_tmux_handoff(
     model: str = "",
     effort: str = "",
     delay_sec: float = 3.0,
+    manual: bool = False,
 ) -> dict[str, Any]:
     """In-session self-handoff: freeze capsule, annotate retiring gen, and schedule detached tmux respawn."""
     p = project.resolve()
+    goal_file = p / GOAL
+    if not goal_file.is_file():
+        raise ValueError(f"Missing {GOAL} in {p}")
+    health = _enforce_auto_handoff_eligibility(p, read(goal_file, {}), manual=manual)
     sess = detect_tmux_session(tmux_session)
     if not sess:
         raise ValueError("Missing --tmux-session (and not running inside a detectable tmux session).")
@@ -981,8 +1165,8 @@ def rotate_tmux_handoff(
         next_actions=next_actions,
         directives=directives,
         allow_dirty=True,
+        inherit_goal_mode=bool(health["goal_mode_active"] and not manual),
     )
-    goal_file = p / GOAL
     with exclusive(state_dir(p) / ".state.lock"):
         g = read(goal_file, {})
         if isinstance(g.get("pending_handoff"), dict):
@@ -1000,7 +1184,7 @@ def rotate_tmux_handoff(
             {
                 "conversationId": old_cid,
                 "annotations": {
-                    "title": f"[Gen-{old_gen} Archived] {proj_name}",
+                    "title": f"[第{old_gen}代-已归档] {proj_name}",
                     "tags": ["auto-research", proj_name, f"gen-{old_gen}", "retired-handoff"],
                 },
             },
@@ -1028,13 +1212,14 @@ def rotate_tmux_handoff(
     return {
         "ok": True,
         "mode": "rotate-tmux",
+        "manual": manual,
         "tmux_session": sess,
         "handoff_in_sec": delay,
         "old_annotated": old_annotated,
         "prepared": prep,
         "message": (
-            f"Generation {prep['target_generation']} handoff scheduled for tmux session '{sess}' in {delay}s. "
-            "End your turn now; the tmux pane will switch to the fresh conversation automatically."
+            f"已为 tmux 会话 '{sess}' 安排第 {prep['target_generation']} 代中文无缝交接（{delay} 秒后切换）。"
+            "请立即用中文简短告别并结束本回合，切勿继续调用其他工具。"
         ),
     }
 
@@ -1046,16 +1231,25 @@ def auto_relay_handoff(
     next_actions: list[str] | None = None,
     model: str = "pro",
     tmux_session: str = "",
+    manual: bool = False,
 ) -> dict[str, Any]:
     """Mode B: Spawn Generation-(N+1) via Antigravity ConversationService and atomically transfer the lease."""
     p = project.resolve()
-    prep = prepare_handoff(project=p, memo=memo, next_actions=next_actions, allow_dirty=True)
+    g0 = read(p / GOAL, {})
+    health = _enforce_auto_handoff_eligibility(p, g0, manual=manual)
+    prep = prepare_handoff(
+        project=p,
+        memo=memo,
+        next_actions=next_actions,
+        allow_dirty=True,
+        inherit_goal_mode=bool(health["goal_mode_active"] and not manual),
+    )
     g = read(p / GOAL, {})
     proj_name = str(g.get("project") or p.name)
     target_gen = prep["target_generation"]
 
     req_body: dict[str, Any] = {
-        "title": f"[Gen-{target_gen} Active] {proj_name}",
+        "title": f"[第{target_gen}代-当前主控] {proj_name}",
         "model": model,
         "tags": ["auto-research", proj_name, f"gen-{target_gen}", "active-owner"],
         "prompt": [{"text": prep["bootstrap_prompt"]}],
@@ -1188,7 +1382,7 @@ def status_report(project: Path, conversation_id: str = "") -> dict[str, Any]:
     g = read(p / GOAL, {})
     if not g:
         raise ValueError(f"Missing or empty {GOAL} in {p}")
-    cid = (conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or str(g.get("conversation_id") or "")).strip()
+    cid = (conversation_id or str(g.get("conversation_id") or "") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
     health = check_context_health(cid, g)
     git_st = collect_git_and_lock_state(p)
     comp = collect_compute_and_broker_state(p)
@@ -1266,6 +1460,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_rt.add_argument("--model", default="")
     s_rt.add_argument("--effort", default="")
     s_rt.add_argument("--delay-sec", type=float, default=3.0)
+    s_rt.add_argument("--manual", action="store_true", help="Explicitly requested by the user right now")
 
     s_ar = sub.add_parser("auto-relay", help="Spawn Generation-(N+1) via ConversationService and transfer lease automatically")
     s_ar.add_argument("--project-dir", type=Path, required=True)
@@ -1273,6 +1468,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_ar.add_argument("--next-action", action="append", default=[])
     s_ar.add_argument("--model", default="pro")
     s_ar.add_argument("--tmux-session", default="")
+    s_ar.add_argument("--manual", action="store_true", help="Explicitly requested by the user right now")
 
     s_sh = sub.add_parser("search-history", help="Search verbatim transcript.jsonl logs across ancestor generations")
     s_sh.add_argument("--project-dir", type=Path, required=True)
@@ -1324,7 +1520,12 @@ def main() -> int:
         if not isinstance(pending, dict) or not pending.get("token"):
             raise ValueError("No pending_handoff ticket; run `prepare` first.")
         sys.stdout.write(
-            build_bootstrap_prompt(p, pending["token"], int(pending.get("target_generation") or 2))
+            build_bootstrap_prompt(
+                p,
+                pending["token"],
+                int(pending.get("target_generation") or 2),
+                inherit_goal_mode=bool(pending.get("inherit_goal_mode", False)),
+            )
         )
         return 0
     elif args.subcmd == "rotate-tmux":
@@ -1340,6 +1541,7 @@ def main() -> int:
             model=args.model,
             effort=args.effort,
             delay_sec=args.delay_sec,
+            manual=args.manual,
         )
     elif args.subcmd == "auto-relay":
         out = auto_relay_handoff(
@@ -1348,6 +1550,7 @@ def main() -> int:
             next_actions=args.next_action,
             model=args.model,
             tmux_session=args.tmux_session,
+            manual=args.manual,
         )
     elif args.subcmd == "search-history":
         out = search_ancestor_history(

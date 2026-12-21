@@ -119,8 +119,12 @@ class SessionHandoffTests(unittest.TestCase):
         # Goal scientific revision MUST remain 100% invariant across handoff metadata updates
         self.assertEqual(state.version(state.read(self.goal_path)), before_rev)
 
-        # HANDOFF_CURRENT.md must exist, contain key sections, and keep git worktree clean
+        # HANDOFF_CURRENT.md and bootstrap_prompt must be native Chinese by default
         pkt = (self.proj / sh.PACKET_FILENAME).read_text(encoding="utf-8")
+        self.assertIn("主控会话交接胶囊", pkt)
+        self.assertIn("默认交互语言", pkt)
+        self.assertIn("必须默认使用自然、清晰的中文", prep["bootstrap_prompt"])
+        self.assertFalse(prep["bootstrap_prompt"].startswith("/goal "))
         self.assertIn("Always use Astra Ultra", pkt)
         self.assertIn("DEAD-END / NEGATIVE-RESULT FIREWALL", pkt)
         self.assertIn("exp01_dead", pkt)
@@ -204,33 +208,76 @@ class SessionHandoffTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(p_write_new.stdout)["decision"], "allow")
 
-    def test_context_health_zones_and_stop_gate_advisories(self):
-        self._write_transcript("gen-1-cid", ['{"step": 1}'], extra_full_bytes=10 * 1024 * 1024)
-        self.assertEqual(sh.check_context_health("gen-1-cid")["zone"], "green")
+    def test_context_health_zones_goal_gate_and_12h_cooldown(self):
+        import time as _time
 
-        self._write_transcript("gen-1-cid", ['{"step": 1}'], extra_full_bytes=75 * 1024 * 1024)
-        self.assertEqual(sh.check_context_health("gen-1-cid")["zone"], "yellow")
-        self.assertIn("CONTEXT_YELLOW", gate.evaluate_goal(self.goal_path, "gen-1-cid") or "")
-
-        self._write_transcript("gen-1-cid", ['{"step": 1}'], extra_full_bytes=120 * 1024 * 1024)
-        self.assertEqual(sh.check_context_health("gen-1-cid")["zone"], "red")
-        msg_semi = gate.evaluate_goal(self.goal_path, "gen-1-cid") or ""
-        self.assertIn("CONTEXT_RED", msg_semi)
-        self.assertIn("session_handoff.py rotate-tmux", msg_semi)
-
+        # 1. Interactive session WITHOUT /goal: even at 160 MB & 15h old, auto-handoff MUST remain OFF
+        old_start = round(_time.time() - 15 * 3600, 2)
         g = state.read(self.goal_path)
-        g["auto_handoff_mb"] = 100
+        g["generation_started_epoch"] = old_start
         state.save(self.goal_path, g)
-        msg_auto = gate.evaluate_goal(self.goal_path, "gen-1-cid") or ""
-        self.assertIn("session_handoff.py auto-relay", msg_auto)
+
+        self._write_transcript(
+            "gen-1-cid",
+            ['{"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\\n普通交互提问"}'],
+            extra_full_bytes=160 * 1024 * 1024,
+        )
+        h_no_goal = sh.check_context_health("gen-1-cid", state.read(self.goal_path))
+        self.assertEqual(h_no_goal["zone"], "red")
+        self.assertFalse(h_no_goal["goal_mode_active"])
+        self.assertFalse(h_no_goal["auto_handoff_due"])
+        # Stop gate must NOT nag or inject CONTEXT_RED when /goal is not active
+        msg_interactive = gate.evaluate_goal(self.goal_path, "gen-1-cid") or ""
+        self.assertIn("请默认使用中文汇报推进", msg_interactive)
+        self.assertNotIn("CONTEXT_RED", msg_interactive)
+        self.assertNotIn("CONTEXT_YELLOW", msg_interactive)
+        with self.assertRaisesRegex(ValueError, "未开启 /goal"):
+            sh.rotate_tmux_handoff(self.proj, tmux_session="ar-demo", manual=False)
+
+        # 2. Session WITH /goal, but only 3h old and 3 MB / 450 steps (exact replica of premature 2h churn):
+        #    MUST stay GREEN and block premature auto-handoff!
+        recent_start = round(_time.time() - 3 * 3600, 2)
+        g["generation_started_epoch"] = recent_start
+        state.save(self.goal_path, g)
+        steps_450 = [
+            '{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\\n/goal 通宵推进实验"}'
+        ] + [f'{{"step_index": {i}, "type": "GENERIC"}}' for i in range(1, 450)]
+        self._write_transcript("gen-1-cid", steps_450, extra_full_bytes=3 * 1024 * 1024)
+        h_young = sh.check_context_health("gen-1-cid", state.read(self.goal_path))
+        self.assertTrue(h_young["goal_mode_active"])
+        self.assertEqual(h_young["zone"], "green")
+        self.assertFalse(h_young["cooldown_satisfied"])
+        self.assertFalse(h_young["auto_handoff_due"])
+        with self.assertRaisesRegex(ValueError, "尚未达到换代阈值或最低冷却间隔"):
+            sh.rotate_tmux_handoff(self.proj, tmux_session="ar-demo", manual=False)
+
+        # 3. Session WITH /goal AND >=12h cooldown AND >=140 MB red threshold -> auto_handoff_due = True!
+        g["generation_started_epoch"] = old_start
+        state.save(self.goal_path, g)
+        self._write_transcript("gen-1-cid", steps_450, extra_full_bytes=150 * 1024 * 1024)
+        h_due = sh.check_context_health("gen-1-cid", state.read(self.goal_path))
+        self.assertTrue(h_due["goal_mode_active"])
+        self.assertEqual(h_due["zone"], "red")
+        self.assertTrue(h_due["cooldown_satisfied"])
+        self.assertTrue(h_due["auto_handoff_due"])
+        msg_due = gate.evaluate_goal(self.goal_path, "gen-1-cid") or ""
+        self.assertIn("CONTEXT_RED", msg_due)
+        self.assertIn("session_handoff.py rotate-tmux", msg_due)
 
     def test_auto_relay_and_takeover_and_tier3_transcript_search(self):
+        import time as _time
+
+        g = state.read(self.goal_path)
+        g["generation_started_epoch"] = round(_time.time() - 14 * 3600, 2)
+        state.save(self.goal_path, g)
         self._write_transcript(
             "gen-1-cid",
             [
-                '{"step": 1, "note": "Discovered Jacobian pullback G_k collapse at k=18"}',
-                '{"step": 2, "secret": "api_key=super_secret_value_123"}',
+                '{"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\\n/goal 持续自主探索"}',
+                '{"step_index": 1, "note": "Discovered Jacobian pullback G_k collapse at k=18"}',
+                '{"step_index": 2, "secret": "api_key=super_secret_value_123"}',
             ],
+            extra_full_bytes=150 * 1024 * 1024,
         )
         calls = []
 
@@ -241,7 +288,7 @@ class SessionHandoffTests(unittest.TestCase):
             return {"conversation": {"id": payload.get("conversationId")}}
 
         with patch.object(sh, "call_conversation_service", side_effect=fake_rpc):
-            relayed = sh.auto_relay_handoff(self.proj, memo="Overnight wave boundary")
+            relayed = sh.auto_relay_handoff(self.proj, memo="跨天波次自动交接")
         self.assertTrue(relayed["ok"])
         self.assertEqual(relayed["new_conversation_id"], "gen-2-auto")
         self.assertEqual(state.read(self.goal_path)["conversation_id"], "gen-2-auto")
@@ -249,6 +296,11 @@ class SessionHandoffTests(unittest.TestCase):
         create_calls = [p for m, p in calls if m == "CreateConversation"]
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(create_calls[0]["model"], "pro")
+        self.assertIn("[第2代-当前主控]", create_calls[0]["title"])
+        # Auto-relayed /goal run MUST inherit `/goal ` prefix and Chinese mandate in bootstrap prompt
+        sent_prompt = create_calls[0]["prompt"][0]["text"]
+        self.assertTrue(sent_prompt.startswith("/goal 【Auto Research 第 2 代主控会话接班指令】"))
+        self.assertIn("必须默认使用自然、清晰的中文", sent_prompt)
 
         # Tier-3 search finds Gen-1 verbatim note and scrubs secrets
         found = sh.search_ancestor_history(self.proj, query="Jacobian pullback G_k")
@@ -274,9 +326,10 @@ class SessionHandoffTests(unittest.TestCase):
             res = sh.rotate_tmux_handoff(
                 self.proj,
                 tmux_session="ar-demo",
-                memo="Ready to hand off inside tmux",
-                next_actions=["Verify GPU 0 job"],
+                memo="用户手动要求立即交接",
+                next_actions=["核查 GPU 0 任务"],
                 delay_sec=2.0,
+                manual=True,
             )
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "rotate-tmux")
