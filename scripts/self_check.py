@@ -30,6 +30,7 @@ LOG_PY = HUB / "scripts" / "log_experiment.py"
 CLUSTER_CTL = HUB / "scripts" / "cluster_ctl.py"
 MIHOMO_SETUP = HUB / "proxy" / "setup_local_mihomo.py"
 LAUNCHER = HUB / "bin" / "agy-research"
+HANDOFF_PY = HUB / "scripts" / "session_handoff.py"
 PYTHON_BIN = sys.executable
 
 PASS_COUNT = 0
@@ -111,6 +112,15 @@ def test_isolation_and_binaries() -> None:
         "SANDBOXED=0" in launcher_txt and '"enableTerminalSandbox":false' in launcher_txt and "AR_TMUX_SOCKET_NAME" in launcher_txt,
         "agy-research configures isolated tmux + unsandboxed GPU/Slurm/network",
     )
+    check("--handoff" in launcher_txt and "session_handoff.py" in launcher_txt, "agy-research supports --handoff generation rotation")
+    res_ho = subprocess.run(
+        [PYTHON_BIN, str(HANDOFF_PY), "--help"],
+        capture_output=True,
+        text=True,
+        env=LIVE_PROFILE.build_isolated_env(),
+        timeout=10,
+    )
+    check(res_ho.returncode == 0 and "auto-relay" in res_ho.stdout and "search-history" in res_ho.stdout, "session_handoff.py CLI ready")
 
     env = LIVE_PROFILE.build_isolated_env()
     res = subprocess.run(
@@ -259,9 +269,9 @@ def test_mcp_protocol_and_isolation(mock_cfg_env: dict[str, str], mock_raw_dir: 
             check({"review_id", "changes"} <= set(props) and props["purpose"]["default"] == "launch"
                   and set(props["purpose"]["enum"]) == {"launch", "alignment"}, "Experiment preflight schema")
         if t["name"] == "astra_cycle":
-            check(set(props) == {"ack", "reason", "job_id", "submit", "implement", "token"}, "Astra cycle decision schema")
+            check(set(props) == {"ack", "reason", "job_id", "submit", "implement", "token", "cwd"}, "Astra cycle decision schema")
         elif t["name"] == "astra_wait":
-            check("job_id" in props and "wait_sec" in props, "astra_wait schema exposes job_id & wait_sec")
+            check({"job_id", "wait_sec", "cwd"} <= set(props), "astra_wait schema exposes job_id, wait_sec & cwd")
         else:
             check(set(props["context_profile"]["enum"]) == {"auto", "inherit", "standard", "extended"}
                   and "context_budget" in props, f"{t['name']} exposes optional window settings")

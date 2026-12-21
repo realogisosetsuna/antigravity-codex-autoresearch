@@ -2,23 +2,58 @@
 
 [返回首页](README.md) · [实验调度](docs/experiments.md) · [Codex 任务恢复](docs/astra.md#找回任务)
 
-## 接手运行中的项目
+## 接手运行中的项目与主控会话代际交接（v3.8）
 
-1. 在登录节点先读工作区的 `docs/USER_LONG_TERM_STANDING_ORDERS.md`，核实节点、工作目录和主会话。在系统仓库根目录执行下列查询，把 `demo` 换成实际课题名。外部实验目录可直接将 `P` 设置为隔离工作区内的绝对路径。
+### 1. 日常断线重连（同一代会话未过长）
+
+1. 在登录节点先读工作区的 `docs/USER_LONG_TERM_STANDING_ORDERS.md`，核实节点、工作目录和隔离 `tmux -L hpcuser_ar` 主会话。在系统仓库根目录执行下列只读巡检与上下文健康度检查（把 `demo` 换成实际课题名；外部实验目录可直接将 `P` 设为隔离工作区内的绝对路径）：
 
 ```bash
 hostname
 tmux -L hpcuser_ar list-sessions
 P="$PWD/projects/demo"
 python3 scripts/project_doctor.py --project-dir "$P"
+python3 scripts/session_handoff.py status --project-dir "$P"
 python3 scripts/watch_results.py --project-dir "$P" --status
 ```
 
-2. 主会话仍在时用 `tmux -L hpcuser_ar attach-session -t ar_demo` 重连。若主控已退出，核对 `RESEARCH_GOAL.json` 中的 `conversation_id` 后用 `bin/agy-research -P "$P" -r "$CID" -t ar_demo` 恢复原对话。启动前先把 `CID` 设为该项目原主控的会话 ID，检查私有 tmux 服务里的同名会话。保留现有 ID、定时检查、已批准队列和在途作业。
-3. 确认项目已使用当前控制格式。旧课题先看[导入旧项目](#导入旧项目)。核对 `goal_version` 和当前阶段，执行[状态查询](README.md#查看当前状态)，在主会话用 `astra_cycle` 收取建议。`harvest` 只收已批准的工作，`wait` 先补齐验证。断线后按[集群流程](plugins/auto-research/skills/auto-research/references/cluster_gpu_storage.md)核对原集群、作业和产物，避免重复投递。
-4. 交接时可运行 `python3 scripts/project_doctor.py --project-dir "$P" --record`。输出的 `private_state` 指向私有的 `HANDOFF.md`、`status.json` 和目标历史。记录节点、工作目录、作业 ID、PID、预期产物和下次检查。需要记录其他判断时，可加 `--decision hold --reason "missing control" --next-test "matched budget" --budget "2 GPU hours"`。每批 Astra 分析仍须用实际任务 ID 登记判断。
+2. 主会话仍在时用 `tmux -L hpcuser_ar attach-session -t ar_demo` 重连（`agy-research -t` 遇到不存在的会话名会新建会话，先核实名称）。核对项目 `RESEARCH_GOAL.json`（或 `state/auto-research/RESEARCH_GOAL.json`）中的 `conversation_id`、`session_generation`、`goal_version`、当前阶段和批准队列。后台 Slurm/GPU 训练作业与 Codex Astra 任务（`astra_runtime.py`）均独立运行，连接中断或主控换代**不会停止在途训练**。若原会话已退出且无需换代，先把 `CID` 设为原 `conversation_id`，再用 `bin/agy-research -P "$P" -r "$CID" -t ar_demo` 恢复原对话。
+3. 确认项目已使用当前控制格式（旧课题先看[导入旧项目](#导入旧项目)），执行[状态查询](README.md#查看当前状态)，在主会话用 `astra_cycle` 收取建议。`harvest` 只收已批准的工作，`wait` 先补齐验证。断线后按[集群流程](plugins/auto-research/skills/auto-research/references/cluster_gpu_storage.md)核对原集群、作业和产物，避免重复投递。需要记录判断时可运行 `python3 scripts/project_doctor.py --project-dir "$P" --record`（支持 `--decision` / `--reason` / `--next-test` / `--budget`）。
 
-隔离模式默认在工作区的 `.local/state/auto-research/` 按系统仓库和项目绝对路径组织私有状态。更换节点、目录或 `AR_STATE_HOME` 后先核实原记录。回执、交接摘要和备份可能包含未发表成果，请勿提交到系统仓库。
+### 2. 主控会话代际交接（仅在 `/goal` 长跑达阈值或手动指定时触发，全程默认中文）
+
+为避免频繁换代造成溯源碎片化，**常规交互会话（未启用 `/goal`）绝不会自动换代**；自动换代仅在以下条件**同时满足**时才允许触发：
+1. 当前会话已明确开启 **`/goal` 长期无人值守模式**（或在 `RESEARCH_GOAL.json` 中显式设置 `"unattended_goal_mode": true` / `"auto_handoff_mb"`）；
+2. 当前代际**至少已连续运行满 `12 小时` 冷却期**（除非轨迹体积突破 `220 MB` 紧急上限）；
+3. 真实上下文进入红线区（JSONL 轨迹 `≥ 140 MB`、JSONL 步数 `≥ 6,500 步`、或连续 3 轮模型实时上下文 `≥ 820,000 tokens`）。
+
+所有交接胶囊 `HANDOFF_CURRENT.md`、新一代冷启动引导词与会话归档标题（`[第N代-已归档]` / `[第N+1代-当前主控]`）均**原生使用中文**，确保新一代会话开局即默认使用中文汇报交互：
+
+- **方式 A1：用户手动要求会话内立即自我交接（需显式加 `--manual`）**
+  在隔离 `tmux -L hpcuser_ar` 会话里当您本人希望立即换代时，让主控执行带 `--manual` 的 `rotate-tmux`：
+  ```bash
+  python3 scripts/session_handoff.py rotate-tmux --manual --project-dir "$P" \
+    --tmux-session ar_demo \
+    --memo "刚完成阶段验证，后台 Slurm 作业正在跑，接班后等待收割并登记台账" \
+    --next-action "检查在途作业产物并登记 EXPERIMENTS.tsv"
+  ```
+
+- **方式 A2：从外部终端一键隔离 `tmux` 原地换代**
+  ```bash
+  bin/agy-research --handoff -P "$P" -t ar_demo
+  ```
+
+- **方式 B：`/goal` 长期无人值守达阈值自动换代**
+  当您通过 `/goal ...` 启动跨天无人值守长跑后，系统在跑满 `12 小时` 且触达红线时才会提示主控在干净检查点执行不带 `--manual` 的 `rotate-tmux`（隔离 `tmux` 内）或 `auto-relay`（后台 API），新会话会自动继承 `/goal` 模式与中文交互规范继续推进；8–12 小时以内的单夜任务将全程保持在同一会话内，不再拆分多代。
+
+- **旧会话已退出后的直接接管与历代原始对话检索**
+  - 若原会话已被 `/exit` 关闭，在新会话中执行 `python3 scripts/session_handoff.py takeover --project-dir "$P"` 即可一步重建 `HANDOFF_CURRENT.md` 并接管租约。
+  - 若新会话需查证前几代原始逐字对话中的细节，无需加载数百 MB 历史，直接按需检索：
+    ```bash
+    python3 scripts/session_handoff.py search-history --project-dir "$P" --query "关键术语或实验号"
+    ```
+
+隔离模式默认在工作区的 `.local/state/auto-research/` 按系统仓库和项目绝对路径组织私有状态；历代交接快照保存在项目的 `runs/handoffs/` 下。更换节点、目录或 `AR_STATE_HOME` 后先核实原记录。日志、回执和交接摘要可能包含未发表结果，已默认从 Git 提交中排除。
 
 ## 安装到新节点
 

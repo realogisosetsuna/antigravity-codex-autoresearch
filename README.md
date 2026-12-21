@@ -50,6 +50,7 @@ flowchart LR
 ```bash
 P="$PWD/projects/demo"
 python3 scripts/project_doctor.py --project-dir "$P"
+python3 scripts/session_handoff.py status --project-dir "$P"
 python3 scripts/hypothesis_ctl.py next-wave --project-dir "$P"
 python3 scripts/research_cycle.py --project-dir "$P"
 ```
@@ -60,7 +61,7 @@ python3 scripts/research_cycle.py --project-dir "$P"
 
 | 我要做什么 | 入口 |
 | --- | --- |
-| 恢复主控、部署新节点、刷新插件或迁移旧项目 | [交接与维护](AGENT_HANDOFF.md) |
+| 恢复主控、主控代际交接（消除长会话降智）、部署新节点或迁移旧项目 | [交接与维护](AGENT_HANDOFF.md) |
 | 登记结果、处理待收队列、选择候选或停止探索 | [实验与调度](docs/experiments.md) |
 | 分配 Codex 工作、选择窗口、找回后台任务 | [Astra 协作](docs/astra.md) |
 | 核对节点、显卡归属、本地盘与跨节点作业 | [集群操作](plugins/auto-research/skills/auto-research/references/cluster_gpu_storage.md) |

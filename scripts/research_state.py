@@ -10,11 +10,12 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from ar_config import control_path, HUB_ROOT, get_runtime_profile, project_path
 
-VERSION = "3.7.0"
+VERSION = "3.8.2"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"
@@ -134,6 +135,16 @@ def version(goal):
         "research_mode",
         "astra_sac_signoff_job_id",
         "manuscript_sha256",
+        "session_generation",
+        "generation_started_at",
+        "generation_started_epoch",
+        "pending_handoff",
+        "handoff_history",
+        "standing_directives",
+        "handoff_policy",
+        "auto_handoff_mb",
+        "auto_handoff",
+        "unattended_goal_mode",
     }
     return digest({k: v for k, v in goal.items() if k not in ignored})
 
@@ -328,16 +339,22 @@ def snapshot(project, record=False, decision=None):
                 result.append(None)
         return result
 
-    initial = stamps()
-    if goal != read(control_path(project, GOAL)):
-        raise RuntimeError("goal changed during inspection")
-    ledger = ledger_info(project)
-    audit = read(project_path(project / AUDIT), {})
-    problems = issues(project, goal, ledger, audit)
-    if not goal.get("completed") and goal.get("completed_at"):
-        problems.append("previous completion metadata retained")
-    if initial != stamps():
-        raise RuntimeError("snapshot changed during inspection")
+    goal_file = control_path(project, GOAL)
+    for attempt in range(3):
+        initial = stamps()
+        goal = read(goal_file)
+        if not isinstance(goal, dict):
+            raise ValueError("goal unavailable")
+        ledger = ledger_info(project)
+        audit = read(project_path(project / AUDIT), {})
+        problems = issues(project, goal, ledger, audit)
+        if not goal.get("completed") and goal.get("completed_at"):
+            problems.append("previous completion metadata retained")
+        if initial == stamps() and goal == read(goal_file):
+            break
+        if attempt == 2:
+            raise RuntimeError("snapshot changed during inspection")
+        time.sleep(0.04)
     revision = version(goal)
     report = dict(
         release=VERSION,
@@ -346,6 +363,8 @@ def snapshot(project, record=False, decision=None):
         checked_at=now(),
         revision=revision,
         goal_version=goal.get("goal_version", 0),
+        session_generation=int(goal.get("session_generation") or 1),
+        handoff_generations=len(goal.get("handoff_history") or []),
         objective=goal.get("objective"),
         constraints=goal.get("constraints", {}),
         phase=goal.get("current_phase"),

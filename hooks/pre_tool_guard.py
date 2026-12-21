@@ -137,6 +137,53 @@ def _is_inside_allowed_roots(target_path: str, prof: RuntimeProfile) -> bool:
     return False
 
 
+def find_retired_generation_block(start_path: str, conv_id: str, prof: RuntimeProfile) -> dict[str, Any] | None:
+    """Prevent a retired generation conversation from mutating a handed-off project (Split-Brain Guard)."""
+    if not start_path or not conv_id:
+        return None
+    p = Path(start_path).resolve(strict=False)
+    if not _is_inside_allowed_roots(str(p), prof):
+        return None
+    cur = p if p.is_dir() else p.parent
+    for _ in range(12):
+        if not _is_inside_allowed_roots(str(cur), prof):
+            break
+        nested_goal = cur / "state" / "auto-research" / "RESEARCH_GOAL.json"
+        root_goal = cur / "RESEARCH_GOAL.json"
+        goal_file = (
+            nested_goal
+            if (not (cur / "state").is_symlink() and not nested_goal.parent.is_symlink() and nested_goal.is_file())
+            else (root_goal if root_goal.is_file() else None)
+        )
+        if goal_file is not None:
+            try:
+                g = json.loads(goal_file.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            owner = str(g.get("conversation_id") or "").strip()
+            if not owner or owner == conv_id:
+                return None
+            retired = {
+                str(h.get("conversation_id") or "").strip()
+                for h in (g.get("handoff_history") or [])
+                if isinstance(h, dict)
+            }
+            if conv_id in retired:
+                gen = g.get("session_generation", "?")
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Blocked by Split-Brain Generation Guard: Conversation `{conv_id}` is a retired generation "
+                        f"of `{cur.name}` (active owner: Generation {gen} `{owner}`). Switch to the active session."
+                    ),
+                }
+            return None
+        if cur == prof.workspace_root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
 def find_active_eval_lock(start_path: str, prof: RuntimeProfile) -> tuple[Path | None, set[str]]:
     """Discover active EVAL_PROTOCOL.lock.json walking up from `start_path` (v2 CoE I2 guard).
 
@@ -363,8 +410,9 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                     or "--all" in flags or not (devices or count)):
                 return {
                     "decision": "deny",
-                    "reason": "Use acquire --consumer auto_research --count 1, then watch "
-                              "--consumer auto_research --gpus <IDs> only after all users finish.",
+                    "reason": "Use acquire --consumer auto_research --count 1 (or --gpus <IDs>), "
+                              "prepare-use --consumer auto_research --gpus <IDs>, and watch "
+                              "--consumer auto_research --gpus <IDs> only after all tasks finish.",
                 }
 
     # 3. Slurm submission & ownership-verified cancellation policy
@@ -549,6 +597,7 @@ def main() -> int:
         tool_call = payload.get("toolCall") or {}
         tool_name = str(tool_call.get("name") or "")
         args = tool_call.get("args") or {}
+        conv_id = str(payload.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
         ctx = build_guard_context()
         prof: RuntimeProfile = ctx["prof"]
         cwd = str(payload.get("cwd") or prof.workspace_root)
@@ -558,10 +607,15 @@ def main() -> int:
         result: dict[str, Any] = ALLOW_DECISION
         if tool_name in ("write_file", "edit_file"):
             target = norm_path(str(args.get("Path") or ""), cwd, prof)
-            result = check_file_mutation(target, ctx, cwd)
+            retired_blk = find_retired_generation_block(target, conv_id, prof)
+            result = retired_blk if retired_blk else check_file_mutation(target, ctx, cwd)
         elif tool_name == "run_command":
             cmd = str(args.get("CommandLine") or "")
-            result = check_shell_command(cmd, cwd, ctx)
+            retired_blk = find_retired_generation_block(cwd, conv_id, prof)
+            if retired_blk and not re.search(r"^\s*(git\s+status|python3\s+\S*(project_doctor|session_handoff)\.py\s+status)\b", cmd):
+                result = retired_blk
+            else:
+                result = check_shell_command(cmd, cwd, ctx)
 
         if result.get("decision") != "allow":
             log_event(str(result.get("decision")), tool_name, str(result.get("reason", "")))

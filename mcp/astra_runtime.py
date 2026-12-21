@@ -19,7 +19,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from ar_config import control_path, get_runtime_profile, project_path
 import astra_context as windows
-from research_state import bound_project, HUB_ROOT, GOAL, VERSION, now, private_root, read, save, version
+from research_state import bound_project, HUB_ROOT, GOAL, VERSION, fingerprint, now, private_root, read, save, version
 
 
 def effective_effort(requested):
@@ -248,6 +248,8 @@ def supervise(folder, state, cfg):
     )
     save(folder / "state.json", state)
     last_file = Path(cfg["last_msg_path"])
+    if cfg.get("tmpdir") and Path(cfg["tmpdir"]).is_dir():
+        (Path(cfg["tmpdir"]) / "scratch").mkdir(mode=0o700, exist_ok=True)
     while True:
         if (folder / "cancel").exists():
             state.update(state="CANCELED", canceled=True, returncode=-1, last_message="")
@@ -355,15 +357,30 @@ def supervise(folder, state, cfg):
                 ok = False
             if not ok:
                 errors.append("Invalid structured result")
+        violated = [
+            path_str
+            for path_str, before_sha in (cfg.get("protected_fingerprints") or {}).items()
+            if fingerprint(Path(path_str)) != before_sha
+        ]
+        if violated:
+            ok = False
+            state["integrity_violation"] = violated
+            errors.append("Protected control/eval-lock file modified during Astra run: " + ", ".join(violated))
         if state.get("canceled"):
             status = "CANCELED"
         elif state.get("timed_out"):
             status = "TIMEOUT"
+        elif violated:
+            status = "FAILED"
         elif ok:
             status = "SUCCEEDED"
         else:
             status = "FAILED"
-        failure = classify(stderr + str(errors)) if status == "FAILED" else None
+        failure = (
+            "integrity_violation"
+            if violated
+            else (classify(stderr + str(errors)) if status == "FAILED" else None)
+        )
         # Only retry a fresh, read-only consultation which failed before any thread or work.
         if (
             failure == "transport"

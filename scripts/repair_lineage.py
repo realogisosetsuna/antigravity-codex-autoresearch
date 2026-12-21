@@ -89,7 +89,7 @@ def repair(p, exp_id, parent_id, apply=None):
         require(len(matches) == 1, "expected one execution record")
         path, record = next(iter(matches.items()))
         require(
-            record["goal"] == version(goal)
+            not goal.get("completed")
             and record["experiment"] == {k: trial[k] for k in header[1:]},
             "attempt or goal mismatch",
         )
