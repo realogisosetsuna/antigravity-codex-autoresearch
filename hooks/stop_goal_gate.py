@@ -90,6 +90,14 @@ def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
     if g.get("conversation_id") and g["conversation_id"] != conversation_id:
         log_event("not_owner", "Project bound to another active generation (use session_handoff.py claim/takeover)")
         return None
+    pending_ho = g.get("pending_handoff")
+    if (
+        isinstance(pending_ho, dict)
+        and pending_ho.get("rotation_scheduled")
+        and pending_ho.get("from_conversation_id") == conversation_id
+    ):
+        log_event("rotation_scheduled", f"Allowing retiring generation {conversation_id} to stop for scheduled tmux handoff")
+        return None
     status = snapshot(p, record=True)
     if g.get("completed"):
         if status["candidate_ready"]:
@@ -130,8 +138,8 @@ def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
                 else:
                     health_note = (
                         f" [CONTEXT_RED: {health['total_mb']}MB >= {health['red_mb']}MB] "
-                        f"Context bloat warning: at a clean checkpoint run `python3 {HUB_ROOT}/scripts/session_handoff.py prepare --project-dir {p} --memo \"...\"` "
-                        "so the session can rotate via `agy-research --handoff`."
+                        f"Context bloat warning: at a clean checkpoint run `python3 {HUB_ROOT}/scripts/session_handoff.py rotate-tmux --project-dir {p} --memo \"...\"` "
+                        "(or `prepare` + `agy-research --handoff`) to rotate cleanly."
                     )
             elif health["zone"] == "yellow":
                 health_note = f" [CONTEXT_YELLOW: {health['total_mb']}MB / {health['step_count']} steps — plan handoff at next phase boundary]"

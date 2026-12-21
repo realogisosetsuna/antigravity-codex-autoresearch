@@ -936,6 +936,109 @@ def abort_handoff(project: Path) -> dict[str, Any]:
     }
 
 
+def detect_tmux_session(explicit: str = "") -> str:
+    if explicit.strip():
+        return explicit.strip()
+    if not os.environ.get("TMUX"):
+        return ""
+    try:
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "#S"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def rotate_tmux_handoff(
+    project: Path,
+    *,
+    tmux_session: str = "",
+    memo: str = "",
+    next_actions: list[str] | None = None,
+    directives: list[str] | None = None,
+    model: str = "",
+    effort: str = "",
+    delay_sec: float = 3.0,
+) -> dict[str, Any]:
+    """In-session self-handoff: freeze capsule, annotate retiring gen, and schedule detached tmux respawn."""
+    p = project.resolve()
+    sess = detect_tmux_session(tmux_session)
+    if not sess:
+        raise ValueError("Missing --tmux-session (and not running inside a detectable tmux session).")
+    chk = subprocess.run(["tmux", "has-session", "-t", sess], capture_output=True, text=True)
+    if chk.returncode != 0:
+        raise ValueError(f"tmux session '{sess}' does not exist.")
+
+    prep = prepare_handoff(
+        p,
+        memo=memo,
+        next_actions=next_actions,
+        directives=directives,
+        allow_dirty=True,
+    )
+    goal_file = p / GOAL
+    with exclusive(state_dir(p) / ".state.lock"):
+        g = read(goal_file, {})
+        if isinstance(g.get("pending_handoff"), dict):
+            g["pending_handoff"]["rotation_scheduled"] = True
+            g["pending_handoff"]["tmux_session"] = sess
+            save(goal_file, g)
+        proj_name = str(g.get("project") or p.name)
+
+    old_cid = str(prep.get("from_conversation_id") or "").strip()
+    old_gen = int(prep.get("from_generation") or 1)
+    old_annotated = False
+    if old_cid:
+        r_old = call_conversation_service(
+            "UpdateConversation",
+            {
+                "conversationId": old_cid,
+                "annotations": {
+                    "title": f"[Gen-{old_gen} Archived] {proj_name}",
+                    "tags": ["auto-research", proj_name, f"gen-{old_gen}", "retired-handoff"],
+                },
+            },
+        )
+        old_annotated = r_old is not None
+
+    launcher = HUB_ROOT / "bin" / "agy-research"
+    cmd = [str(launcher), "--handoff", "--no-attach", "-P", str(p), "-t", sess]
+    if model.strip():
+        cmd.extend(["--model", model.strip()])
+    if effort.strip():
+        cmd.extend(["--effort", effort.strip()])
+    delay = max(0.5, min(30.0, float(delay_sec)))
+    helper_py = (
+        f"import os, time; time.sleep({delay!r}); os.execv({cmd[0]!r}, {cmd!r})"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", helper_py],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        cwd=str(p),
+    )
+    return {
+        "ok": True,
+        "mode": "rotate-tmux",
+        "tmux_session": sess,
+        "handoff_in_sec": delay,
+        "old_annotated": old_annotated,
+        "prepared": prep,
+        "message": (
+            f"Generation {prep['target_generation']} handoff scheduled for tmux session '{sess}' in {delay}s. "
+            "End your turn now; the tmux pane will switch to the fresh conversation automatically."
+        ),
+    }
+
+
 def auto_relay_handoff(
     project: Path,
     *,
@@ -971,15 +1074,34 @@ def auto_relay_handoff(
 
     claimed = claim_handoff(p, token=prep["token"], conversation_id=new_cid)
     tmux_switched = False
-    if tmux_session:
-        agy_bin = os.environ.get("AGY_BIN") or "agy"
-        cmd_str = f"exec {shlex.quote(agy_bin)} -r {shlex.quote(new_cid)}"
-        r_tm = subprocess.run(
-            ["tmux", "respawn-pane", "-k", "-t", tmux_session, "-c", str(p), cmd_str],
-            capture_output=True,
-            text=True,
+    sess = detect_tmux_session(tmux_session) if tmux_session else ""
+    if sess:
+        launcher = HUB_ROOT / "bin" / "agy-research"
+        respawn_cmd = [
+            "tmux",
+            "respawn-pane",
+            "-k",
+            "-t",
+            sess,
+            "-c",
+            str(p),
+            str(launcher),
+            "-P",
+            str(p),
+            "--",
+            "-r",
+            new_cid,
+        ]
+        helper_py = f"import subprocess, time; time.sleep(2.0); subprocess.run({respawn_cmd!r})"
+        subprocess.Popen(
+            [sys.executable, "-c", helper_py],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=str(p),
         )
-        tmux_switched = r_tm.returncode == 0
+        tmux_switched = True
 
     return {
         "ok": True,
@@ -1134,6 +1256,17 @@ def build_parser() -> argparse.ArgumentParser:
     s_bp = sub.add_parser("bootstrap-prompt", help="Print raw bootstrap prompt for an active pending_handoff ticket")
     s_bp.add_argument("--project-dir", type=Path, required=True)
 
+    s_rt = sub.add_parser("rotate-tmux", help="In-session self-handoff: freeze capsule and respawn tmux pane with fresh Generation-(N+1)")
+    s_rt.add_argument("--project-dir", type=Path, required=True)
+    s_rt.add_argument("--tmux-session", default="", help="Target tmux session name (auto-detected from $TMUX if omitted)")
+    s_rt.add_argument("--memo", default="")
+    s_rt.add_argument("--memo-file", type=Path)
+    s_rt.add_argument("--next-action", action="append", default=[])
+    s_rt.add_argument("--directive", action="append", default=[])
+    s_rt.add_argument("--model", default="")
+    s_rt.add_argument("--effort", default="")
+    s_rt.add_argument("--delay-sec", type=float, default=3.0)
+
     s_ar = sub.add_parser("auto-relay", help="Spawn Generation-(N+1) via ConversationService and transfer lease automatically")
     s_ar.add_argument("--project-dir", type=Path, required=True)
     s_ar.add_argument("--memo", default="")
@@ -1194,6 +1327,20 @@ def main() -> int:
             build_bootstrap_prompt(p, pending["token"], int(pending.get("target_generation") or 2))
         )
         return 0
+    elif args.subcmd == "rotate-tmux":
+        memo_text = args.memo
+        if args.memo_file:
+            memo_text = args.memo_file.read_text(encoding="utf-8")
+        out = rotate_tmux_handoff(
+            args.project_dir,
+            tmux_session=args.tmux_session,
+            memo=memo_text,
+            next_actions=args.next_action,
+            directives=args.directive,
+            model=args.model,
+            effort=args.effort,
+            delay_sec=args.delay_sec,
+        )
     elif args.subcmd == "auto-relay":
         out = auto_relay_handoff(
             args.project_dir,

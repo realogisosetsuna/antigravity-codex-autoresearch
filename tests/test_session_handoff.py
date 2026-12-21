@@ -216,7 +216,7 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertEqual(sh.check_context_health("gen-1-cid")["zone"], "red")
         msg_semi = gate.evaluate_goal(self.goal_path, "gen-1-cid") or ""
         self.assertIn("CONTEXT_RED", msg_semi)
-        self.assertIn("session_handoff.py prepare", msg_semi)
+        self.assertIn("session_handoff.py rotate-tmux", msg_semi)
 
         g = state.read(self.goal_path)
         g["auto_handoff_mb"] = 100
@@ -265,6 +265,27 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertTrue(tk["ok"])
         self.assertEqual(state.read(self.goal_path)["conversation_id"], "gen-3-manual")
         self.assertEqual(state.read(self.goal_path)["session_generation"], 3)
+
+    def test_rotate_tmux_schedules_handoff_and_lets_retiring_gen_stop(self):
+        fake_ok = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(sh.subprocess, "run", return_value=fake_ok), patch.object(
+            sh.subprocess, "Popen"
+        ) as popen:
+            res = sh.rotate_tmux_handoff(
+                self.proj,
+                tmux_session="ar-demo",
+                memo="Ready to hand off inside tmux",
+                next_actions=["Verify GPU 0 job"],
+                delay_sec=2.0,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "rotate-tmux")
+        self.assertEqual(res["tmux_session"], "ar-demo")
+        popen.assert_called_once()
+        g = state.read(self.goal_path)
+        self.assertTrue(g["pending_handoff"]["rotation_scheduled"])
+        # Stop hook MUST allow Gen-1 to stop cleanly while 2s tmux respawn countdown runs
+        self.assertIsNone(gate.evaluate_goal(self.goal_path, "gen-1-cid"))
 
 
 if __name__ == "__main__":

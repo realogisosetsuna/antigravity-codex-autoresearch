@@ -20,14 +20,16 @@ python3 scripts/session_handoff.py status --project-dir "$P"
 
 当主控会话交互过久（`context_health.zone` 进入 `yellow` ≥60 MB 或 `red` ≥110 MB）或完成阶段里程碑时，使用三层记忆代际交接将上下文重置回 `<3%`，同时无损继承在途 GPU 作业、Broker 持卡、Astra 线程、负结果禁区与 `standing_directives` 常驻指令：
 
-- **方式 A：一键 `tmux` 原地无缝换代（推荐日常主力）**
-  可在旧主会话内先让主控写入战术备忘（可选）：
+- **方式 A1：会话内一句话全自动自我交接（推荐在 `tmux` 活跃会话内直接使用）**
+  在 `tmux` 会话（如 `ar-conpt`）里直接让当前主控执行 `rotate-tmux`（会自动总结战术备忘、写入 `HANDOFF_CURRENT.md`、归档旧会话并在 3 秒后原地切换当前 `tmux` 窗格到全新一代会话自动 `claim` 接班）：
   ```bash
-  python3 scripts/session_handoff.py prepare --project-dir "$P" \
+  python3 scripts/session_handoff.py rotate-tmux --project-dir "$P" \
+    --tmux-session ar_demo \
     --memo "刚完成 P1 验证，后台 GPU 0,1 正在跑 exp427，接班后等待收割并更新双轨报告" \
     --next-action "检查 exp427 产物并登记 EXPERIMENTS.tsv"
   ```
-  随后在终端一键原地换代（会自动归档重命名旧会话，并在同一 `tmux` 窗口拉起全新一代主控自动认领租约）：
+
+- **方式 A2：从外部终端一键 `tmux` 原地换代（适合旧会话已卡顿或您不想再给旧会话发消息时）**
   ```bash
   agy-research --handoff -P demo -t ar_demo
   ```

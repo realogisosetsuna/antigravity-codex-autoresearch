@@ -28,9 +28,11 @@ Options:
   -P, --project <name_or_path>  Open inside ${HUB_ROOT}/projects/<name> (or abs path)
   -d, --add-dir <dir>           Additional directory to attach to workspace scope (repeatable)
   -e, --effort <level>          Carbon reasoning effort: low|medium|high|xhigh|max (default: high)
+  -m, --model <model_id>        Optional model ID override for agy (e.g. gemini-4-neon-xhigh)
   -t, --tmux [session_name]     Run inside a persistent tmux session (creates or attaches)
   --handoff                     Rotate into a fresh Generation-(N+1) master conversation with HANDOFF_CURRENT.md
   --handoff-memo <text>         Optional tactical memo embedded into HANDOFF_CURRENT.md during --handoff
+  --no-attach                   With -t/--tmux, create or respawn session without attaching the terminal
   --proxy <url>                 Explicitly override HTTP/HTTPS proxy URL
   --sandboxed                   Re-enable strict OS terminal sandbox
   --unsandboxed                 Explicit no-op alias (unsandboxed is already the default)
@@ -60,8 +62,10 @@ PY
 
 TARGET_DIR="${HUB_ROOT}"
 EFFORT="high"
+MODEL=""
 USE_TMUX=0
 TMUX_SESSION=""
+NO_ATTACH=0
 SANDBOXED=0
 HANDOFF=0
 HANDOFF_MEMO=""
@@ -103,6 +107,10 @@ while [[ $# -gt 0 ]]; do
       EFFORT="${2:?Missing value for --effort}"
       shift 2
       ;;
+    -m|--model)
+      MODEL="${2:?Missing value for --model}"
+      shift 2
+      ;;
     -t|--tmux)
       USE_TMUX=1
       if [[ $# -gt 1 ]] && [[ "${2:-}" != -* ]]; then
@@ -133,6 +141,10 @@ while [[ $# -gt 0 ]]; do
       HANDOFF=1
       HANDOFF_MEMO="${2:?Missing text for --handoff-memo}"
       shift 2
+      ;;
+    --no-attach)
+      NO_ATTACH=1
+      shift 1
       ;;
     -h|--help)
       usage
@@ -197,6 +209,9 @@ if [[ "${HANDOFF}" -eq 1 ]]; then
 fi
 
 CMD=("${AGY_BIN}" "--mode" "auto" "--effort" "${EFFORT}")
+if [[ -n "${MODEL}" ]]; then
+  CMD+=("--model" "${MODEL}")
+fi
 for d in "${ADD_DIRS[@]}"; do
   CMD+=("--add-dir" "$d")
 done
@@ -209,7 +224,7 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD+=("${EXTRA_ARGS[@]}")
 fi
 if [[ "${HANDOFF}" -eq 1 ]]; then
-  CMD+=("${BOOTSTRAP_PROMPT}")
+  CMD+=("-i" "${BOOTSTRAP_PROMPT}")
 fi
 
 cd "${TARGET_DIR}"
@@ -225,16 +240,21 @@ if [[ "${USE_TMUX}" -eq 1 ]]; then
       tmux set-environment -t "${TMUX_SESSION}" no_proxy "${NO_PROXY}" || true
     fi
     if [[ "${HANDOFF}" -eq 1 ]]; then
-      printf -v QUOTED_CMD '%q ' "${CMD[@]}"
-      tmux respawn-pane -k -t "${TMUX_SESSION}" -c "${TARGET_DIR}" "exec ${QUOTED_CMD}"
+      tmux respawn-pane -k -t "${TMUX_SESSION}" -c "${TARGET_DIR}" "${CMD[@]}"
       echo "[agy-research] Rotated tmux session '${TMUX_SESSION}' to fresh master generation."
-      if [[ -t 0 ]] && [[ -t 1 ]] && [[ -z "${TMUX:-}" ]]; then
+      if [[ "${NO_ATTACH}" -eq 0 ]] && [[ -t 0 ]] && [[ -t 1 ]] && [[ -z "${TMUX:-}" ]]; then
         exec tmux attach-session -t "${TMUX_SESSION}"
       fi
       exit 0
     fi
+    if [[ "${NO_ATTACH}" -eq 1 ]]; then
+      exit 0
+    fi
     exec tmux attach-session -t "${TMUX_SESSION}"
   else
+    if [[ "${NO_ATTACH}" -eq 1 ]]; then
+      exec tmux new-session -d -s "${TMUX_SESSION}" -c "${TARGET_DIR}" "${CMD[@]}"
+    fi
     exec tmux new-session -s "${TMUX_SESSION}" -c "${TARGET_DIR}" "${CMD[@]}"
   fi
 else
