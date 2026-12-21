@@ -79,8 +79,16 @@ def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
     g = read(goal_path)
     if not g.get("active") or g.get("paused"):
         return None
+    retired_ids = {
+        str(h.get("conversation_id") or "").strip()
+        for h in (g.get("handoff_history") or [])
+        if isinstance(h, dict) and h.get("conversation_id")
+    }
+    if conversation_id and conversation_id in retired_ids and g.get("conversation_id") != conversation_id:
+        log_event("retired_generation", f"Retired generation {conversation_id}; active owner is {g.get('conversation_id')}")
+        return None
     if g.get("conversation_id") and g["conversation_id"] != conversation_id:
-        log_event("not_owner", "No handoff between conversations")
+        log_event("not_owner", "Project bound to another active generation (use session_handoff.py claim/takeover)")
         return None
     status = snapshot(p, record=True)
     if g.get("completed"):
@@ -106,7 +114,30 @@ def evaluate_goal(goal_path: Path, conversation_id: str = "") -> str | None:
         instructions = "Stop discovery. Write a bounded conclusion or negative result. No new experiments."
     else:
         instructions = "Use hypothesis_ctl.py next-wave. Follow the scheduler and current constraints."
-    return f"[Auto Research v3] {g.get('current_phase') or g.get('objective')} / {action}. {instructions} {notice}"
+    health_note = ""
+    if conversation_id:
+        try:
+            from session_handoff import check_context_health
+
+            health = check_context_health(conversation_id, g)
+            if health["zone"] == "red" and not g.get("pending_handoff"):
+                if health["auto_relay"]:
+                    health_note = (
+                        f" [CONTEXT_RED: {health['total_mb']}MB >= {health['red_mb']}MB] "
+                        f"At the next clean checkpoint run `python3 {HUB_ROOT}/scripts/session_handoff.py auto-relay --project-dir {p} --memo \"...\"` "
+                        "to rotate into a fresh generation automatically."
+                    )
+                else:
+                    health_note = (
+                        f" [CONTEXT_RED: {health['total_mb']}MB >= {health['red_mb']}MB] "
+                        f"Context bloat warning: at a clean checkpoint run `python3 {HUB_ROOT}/scripts/session_handoff.py prepare --project-dir {p} --memo \"...\"` "
+                        "so the session can rotate via `agy-research --handoff`."
+                    )
+            elif health["zone"] == "yellow":
+                health_note = f" [CONTEXT_YELLOW: {health['total_mb']}MB / {health['step_count']} steps — plan handoff at next phase boundary]"
+        except Exception:
+            pass
+    return f"[Auto Research v3] {g.get('current_phase') or g.get('objective')} / {action}. {instructions} {notice}{health_note}"
 
 
 def main() -> int:

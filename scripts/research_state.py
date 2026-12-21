@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ar_config import HUB_ROOT
 
-VERSION = "3.7.1"
+VERSION = "3.8.0"
 GOAL = "RESEARCH_GOAL.json"
 LEDGER = "EXPERIMENTS.tsv"
 LOCK = "EVAL_PROTOCOL.lock.json"
@@ -106,6 +106,12 @@ def version(goal):
         "research_mode",
         "astra_sac_signoff_job_id",
         "manuscript_sha256",
+        "session_generation",
+        "pending_handoff",
+        "handoff_history",
+        "standing_directives",
+        "handoff_policy",
+        "auto_handoff_mb",
     }
     return digest({k: v for k, v in goal.items() if k not in ignored})
 
@@ -336,6 +342,8 @@ def snapshot(project, record=False, decision=None):
         checked_at=now(),
         revision=revision,
         goal_version=goal.get("goal_version", 0),
+        session_generation=int(goal.get("session_generation") or 1),
+        handoff_generations=len(goal.get("handoff_history") or []),
         objective=goal.get("objective"),
         constraints=goal.get("constraints", {}),
         phase=goal.get("current_phase"),

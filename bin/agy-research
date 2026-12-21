@@ -29,6 +29,8 @@ Options:
   -d, --add-dir <dir>           Additional directory to attach to workspace scope (repeatable)
   -e, --effort <level>          Carbon reasoning effort: low|medium|high|xhigh|max (default: high)
   -t, --tmux [session_name]     Run inside a persistent tmux session (creates or attaches)
+  --handoff                     Rotate into a fresh Generation-(N+1) master conversation with HANDOFF_CURRENT.md
+  --handoff-memo <text>         Optional tactical memo embedded into HANDOFF_CURRENT.md during --handoff
   --proxy <url>                 Explicitly override HTTP/HTTPS proxy URL
   --sandboxed                   Re-enable strict OS terminal sandbox
   --unsandboxed                 Explicit no-op alias (unsandboxed is already the default)
@@ -61,6 +63,8 @@ EFFORT="high"
 USE_TMUX=0
 TMUX_SESSION=""
 SANDBOXED=0
+HANDOFF=0
+HANDOFF_MEMO=""
 EXPLICIT_PROXY=""
 ADD_DIRS=("${HUB_ROOT}" "${HOME}")
 EXTRA_ARGS=()
@@ -121,6 +125,15 @@ while [[ $# -gt 0 ]]; do
       SANDBOXED=0
       shift 1
       ;;
+    --handoff)
+      HANDOFF=1
+      shift 1
+      ;;
+    --handoff-memo)
+      HANDOFF=1
+      HANDOFF_MEMO="${2:?Missing text for --handoff-memo}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -167,6 +180,22 @@ if [[ -n "${SELECTED_PROXY}" ]]; then
   export HTTPS_PROXY="${SELECTED_PROXY}"
 fi
 
+if [[ "${HANDOFF}" -eq 1 ]]; then
+  if [[ ! -f "${TARGET_DIR}/RESEARCH_GOAL.json" ]]; then
+    echo "Error: --handoff requires a research project directory with RESEARCH_GOAL.json (pass -P <project_name>)." >&2
+    exit 1
+  fi
+  PREP_ARGS=("${HUB_ROOT}/scripts/session_handoff.py" "prepare" "--project-dir" "${TARGET_DIR}")
+  if [[ -n "${HANDOFF_MEMO}" ]]; then
+    PREP_ARGS+=("--memo" "${HANDOFF_MEMO}")
+  else
+    PREP_ARGS+=("--allow-reuse-pending")
+  fi
+  "${PYTHON_BIN}" "${PREP_ARGS[@]}" >/dev/null
+  BOOTSTRAP_PROMPT="$("${PYTHON_BIN}" "${HUB_ROOT}/scripts/session_handoff.py" bootstrap-prompt --project-dir "${TARGET_DIR}")"
+  echo "[agy-research] Prepared Generation Handoff capsule: ${TARGET_DIR}/HANDOFF_CURRENT.md"
+fi
+
 CMD=("${AGY_BIN}" "--mode" "auto" "--effort" "${EFFORT}")
 for d in "${ADD_DIRS[@]}"; do
   CMD+=("--add-dir" "$d")
@@ -179,10 +208,14 @@ fi
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD+=("${EXTRA_ARGS[@]}")
 fi
+if [[ "${HANDOFF}" -eq 1 ]]; then
+  CMD+=("${BOOTSTRAP_PROMPT}")
+fi
 
 cd "${TARGET_DIR}"
 if [[ "${USE_TMUX}" -eq 1 ]]; then
   if tmux has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+    tmux set-environment -t "${TMUX_SESSION}" AUTO_RESEARCH_HOME "${HUB_ROOT}" || true
     if [[ -n "${SELECTED_PROXY}" ]]; then
       tmux set-environment -t "${TMUX_SESSION}" http_proxy "${SELECTED_PROXY}" || true
       tmux set-environment -t "${TMUX_SESSION}" https_proxy "${SELECTED_PROXY}" || true
@@ -190,6 +223,15 @@ if [[ "${USE_TMUX}" -eq 1 ]]; then
       tmux set-environment -t "${TMUX_SESSION}" HTTPS_PROXY "${SELECTED_PROXY}" || true
       tmux set-environment -t "${TMUX_SESSION}" NO_PROXY "${NO_PROXY}" || true
       tmux set-environment -t "${TMUX_SESSION}" no_proxy "${NO_PROXY}" || true
+    fi
+    if [[ "${HANDOFF}" -eq 1 ]]; then
+      printf -v QUOTED_CMD '%q ' "${CMD[@]}"
+      tmux respawn-pane -k -t "${TMUX_SESSION}" -c "${TARGET_DIR}" "exec ${QUOTED_CMD}"
+      echo "[agy-research] Rotated tmux session '${TMUX_SESSION}' to fresh master generation."
+      if [[ -t 0 ]] && [[ -t 1 ]] && [[ -z "${TMUX:-}" ]]; then
+        exec tmux attach-session -t "${TMUX_SESSION}"
+      fi
+      exit 0
     fi
     exec tmux attach-session -t "${TMUX_SESSION}"
   else

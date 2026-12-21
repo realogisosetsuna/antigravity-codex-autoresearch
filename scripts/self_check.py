@@ -24,6 +24,7 @@ LOG_PY = HUB / "scripts" / "log_experiment.py"
 CLUSTER_CTL = HUB / "scripts" / "cluster_ctl.py"
 MIHOMO_SETUP = HUB / "proxy" / "setup_local_mihomo.py"
 LAUNCHER = HUB / "bin" / "agy-research"
+HANDOFF_PY = HUB / "scripts" / "session_handoff.py"
 PYTHON_BIN = shutil.which("/usr/bin/python3") or sys.executable
 
 
@@ -72,6 +73,9 @@ def test_binaries_and_plugin() -> None:
 
     launcher_txt = LAUNCHER.read_text(encoding="utf-8")
     check("SANDBOXED=0" in launcher_txt and '{"enableTerminalSandbox":false}' in launcher_txt, "agy-research defaults to unsandboxed SSH/GPU/network")
+    check("--handoff" in launcher_txt and "session_handoff.py" in launcher_txt, "agy-research supports --handoff generation rotation")
+    res_ho = subprocess.run([PYTHON_BIN, str(HANDOFF_PY), "--help"], capture_output=True, text=True, timeout=10)
+    check(res_ho.returncode == 0 and "auto-relay" in res_ho.stdout and "search-history" in res_ho.stdout, "session_handoff.py CLI ready")
 
     mcp_cfg = json.loads((PLUGIN_DIR / "mcp_config.json").read_text(encoding="utf-8"))
     srv_map = mcp_cfg.get("mcpServers", {})

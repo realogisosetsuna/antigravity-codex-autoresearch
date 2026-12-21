@@ -285,9 +285,15 @@ def finish(state, usage):
             candidate, remainder = divmod(actual * 100, pct)
             pinned = candidate if not remainder and candidate <= plan["limits"]["extended"] else None
     if state["state"] == "SUCCEEDED":
-        save(
-            thread_file(state["owner"], state["project"], thread),
-            dict(window=pinned, history_tokens=plan.get("history_tokens"), model=state["model"],
-                 research_role=state.get("research_role"), goal_revision=state.get("goal_revision"),
-                 sandbox_mode=state.get("sandbox_mode"), preflight=state.get("preflight")),
+        record = dict(
+            window=pinned,
+            history_tokens=plan.get("history_tokens"),
+            model=state["model"],
+            research_role=state.get("research_role"),
+            goal_revision=state.get("goal_revision"),
+            sandbox_mode=state.get("sandbox_mode"),
+            preflight=state.get("preflight"),
         )
+        save(thread_file(state["owner"], state["project"], thread), record)
+        if state["owner"] != state["project"] and (Path(state["project"]) / "RESEARCH_GOAL.json").is_file():
+            save(thread_file(state["project"], state["project"], thread), record)

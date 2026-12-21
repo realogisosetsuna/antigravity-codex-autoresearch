@@ -2,19 +2,47 @@
 
 [返回首页](README.md) · [实验调度](docs/experiments.md) · [Codex 任务恢复](docs/astra.md#找回任务)
 
-## 接手运行中的项目
+## 接手运行中的项目与主控会话代际交接（v3.8）
+
+### 1. 日常断线重连（同一代会话未过长）
 
 1. 执行 `hostname` 和 `tmux list-sessions` 确认节点及主会话。若会话还在，用 `tmux attach-session -t ar_demo` 连接。`agy-research -t` 遇到不存在的会话名会新建会话，先核实名称。
-2. 核对项目根目录、`RESEARCH_GOAL.json` 的 `conversation_id`、`goal_version`、当前阶段和批准队列。连接中断不代表训练已停止。原会话已退出时，恢复绑定的对话，避免覆盖原 ID 或重复提交。
-3. 在系统仓库根目录执行[只读巡检](README.md#查看当前状态)。在主会话调用 `astra_cycle`，检查未收回执和最近决定。`harvest` 只处理已批准的队列，`wait` 先核对验证任务。
-4. 交接前按需执行以下命令。`--record` 会写入私有目录中的 `HANDOFF.md` 和 `status.json`，输出的 `private_state` 给出实际路径。交接时保留项目、节点、工作目录、作业 ID、PID 和预期产物。
+2. 核对项目根目录、`RESEARCH_GOAL.json` 的 `conversation_id`、`session_generation`、`goal_version`、当前阶段和批准队列。后台 GPU 训练（`job_runtime.py`）与 Codex Astra 任务（`astra_runtime.py`）均由独立守护进程监管，连接中断或更换主控会话**不会停止在途训练**。
+3. 在系统仓库根目录执行[只读巡检](README.md#查看当前状态)及上下文健康度检查：
 
 ```bash
 P="$PWD/projects/demo"
-python3 scripts/project_doctor.py --project-dir "$P" --record
+python3 scripts/project_doctor.py --project-dir "$P"
+python3 scripts/session_handoff.py status --project-dir "$P"
 ```
 
-私有状态默认在 `~/.local/state/auto-research/` 下，按系统仓库及项目绝对路径区分。更换节点或目录后，先核对原路径和私有状态再恢复。日志、回执和交接摘要可能包含未发表结果，不要提交到系统仓库。
+### 2. 主控会话代际交接（消除长上下文降智）
+
+当主控会话交互过久（`context_health.zone` 进入 `yellow` ≥60 MB 或 `red` ≥110 MB）或完成阶段里程碑时，使用三层记忆代际交接将上下文重置回 `<3%`，同时无损继承在途 GPU 作业、Broker 持卡、Astra 线程、负结果禁区与 `standing_directives` 常驻指令：
+
+- **方式 A：一键 `tmux` 原地无缝换代（推荐日常主力）**
+  可在旧主会话内先让主控写入战术备忘（可选）：
+  ```bash
+  python3 scripts/session_handoff.py prepare --project-dir "$P" \
+    --memo "刚完成 P1 验证，后台 GPU 0,1 正在跑 exp427，接班后等待收割并更新双轨报告" \
+    --next-action "检查 exp427 产物并登记 EXPERIMENTS.tsv"
+  ```
+  随后在终端一键原地换代（会自动归档重命名旧会话，并在同一 `tmux` 窗口拉起全新一代主控自动认领租约）：
+  ```bash
+  agy-research --handoff -P demo -t ar_demo
+  ```
+
+- **方式 B：通宵 `/goal` 无人值守 API 自动换代（可选配置）**
+  在项目的 `RESEARCH_GOAL.json` 中设置 `"auto_handoff_mb": 110`（或在 `handoff_policy.auto_relay` 中开启）。主控在跨过红线且处于干净检查点时，会调用 `python3 scripts/session_handoff.py auto-relay --project-dir "$P" --memo "..."`，通过本机 `ConversationService` 自动派生下一代主控并完成原子租约移交；旧代际由 `stop_goal_gate.py` 与 `pre_tool_guard.py` 双重锁定退役，严防双主脑裂。
+
+- **旧会话已退出后的直接接管与历代原始对话检索**
+  - 若原会话已被 `/exit` 关闭，在新会话中执行 `python3 scripts/session_handoff.py takeover --project-dir "$P"` 即可一步重建 `HANDOFF_CURRENT.md` 并接管租约。
+  - 若新会话需查证前几代原始逐字对话中的细节，无需加载数百 MB 历史，直接按需检索：
+    ```bash
+    python3 scripts/session_handoff.py search-history --project-dir "$P" --query "关键术语或实验号"
+    ```
+
+私有状态默认在 `~/.local/state/auto-research/` 下，按系统仓库及项目绝对路径区分；历代交接快照保存在项目的 `runs/handoffs/` 下。日志、回执和交接摘要可能包含未发表结果，已默认从 Git 提交中排除。
 
 ## 安装到新节点
 

@@ -661,8 +661,7 @@ def handle_astra_review(args: dict[str, Any], progress_token: Any = None) -> tup
     changes = str(args.get("changes") or "").strip()
     project = runtime.project_root(cwd)
     goal = read(project / GOAL, {})
-    owner, _ = runtime.client_scope()
-    scope = digest([owner, str(cwd), version(goal), goal.get("conversation_id"), key])
+    scope = digest([str(project), str(cwd), version(goal), key])
     # Serialize only lookup + submission. Waiting must not hold up unrelated work.
     with exclusive(private_root() / "reviews" / (scope + ".lock")):
         prior = preflight.previous(scope, runtime.observed)

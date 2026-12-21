@@ -4,7 +4,7 @@ Apply these rules in the hub and in projects with `RESEARCH_GOAL.json` or `RESEA
 
 ## Ownership and evidence
 
-- Carbon owns the main working tree, ledger, merges and compute scheduling. Preserve the bound conversation, approved queue, ongoing jobs and wakeups.
+- Carbon owns the main working tree, ledger, merges and compute scheduling. Preserve the active generation lease (`conversation_id` / `session_generation`), `standing_directives`, approved queue, ongoing jobs and wakeups. When context grows past the yellow/red threshold (`CONTEXT_YELLOW` / `CONTEXT_RED`) or the user requests a session rotation, prepare or execute an atomic generation handoff via `scripts/session_handoff.py` (`prepare` -> `claim`, `takeover`, or `auto-relay`) at a clean checkpoint without interrupting detached GPU or Astra jobs. Never act on a project from a retired generation session.
 - Start handoffs and result batches with `astra_cycle`. Read the analysis and record `job_id`, `ack` and a reason. Lead with the strongest supported claim per comparison. Check actual evidence reads, matched controls, effect sizes and counterexamples. Close settled questions. Separate scope limits from blockers. An actor label alone cannot establish consultation.
 - Delegate experiment design and bounded implementation with tests to Astra. Use only `ultra` (including rechecks) or `persistent` for bounded multi-step work with a stop condition. Keep edits in a separate Git worktree and verify the diff before integration.
 - For reserved code changes call `astra_cycle(implement=id, token=token)`, collect with `astra_wait`, review the CPU tests and integrate only an approved diff. Reuse existing code when sufficient. Do not dispatch during harvest.

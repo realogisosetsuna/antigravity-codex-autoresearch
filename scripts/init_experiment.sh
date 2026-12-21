@@ -98,6 +98,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .venv/
+HANDOFF_CURRENT.md
 runs/
 data/
 checkpoints/

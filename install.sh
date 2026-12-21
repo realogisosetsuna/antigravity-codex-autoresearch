@@ -23,6 +23,7 @@ chmod +x "${HUB_ROOT}/install.sh" \
          "${HUB_ROOT}/scripts/lock_eval_protocol.py" \
          "${HUB_ROOT}/scripts/log_experiment.py" \
          "${HUB_ROOT}/scripts/migrate_v3.py" \
+         "${HUB_ROOT}/scripts/session_handoff.py" \
          "${HUB_ROOT}/scripts/sync_plugin.sh" \
          "${HUB_ROOT}/scripts/self_check.py"
 

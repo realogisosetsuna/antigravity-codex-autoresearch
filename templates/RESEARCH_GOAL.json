@@ -8,6 +8,8 @@
   "project": "{{PROJECT_NAME}}",
   "objective": "{{OBJECTIVE}}",
   "conversation_id": "",
+  "session_generation": 1,
+  "standing_directives": [],
   "active": false,
   "completed": false,
   "min_experiments": 3,
