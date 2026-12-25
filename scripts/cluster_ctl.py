@@ -963,6 +963,14 @@ def cmd_slurm_check(args: argparse.Namespace) -> int:
 
 
 def cmd_slurm_cancel(args: argparse.Namespace) -> int:
+    if bool((CLUSTER_CFG.get("scheduler") or {}).get("protect_slurm_allocations", False)):
+        print(
+            "Refused by Slurm Allocation Protection Policy (scheduler.protect_slurm_allocations=true): "
+            "Never cancel or release an acquired/queued Slurm job allocation! Clear/stop ONLY the inner GPU worker "
+            "processes running inside the job and hand over the live Slurm JobID to the target session.",
+            file=sys.stderr,
+        )
+        return 2
     jid = str(args.job_id).strip()
     owned, msg = verify_slurm_job_ownership(jid)
     if not owned:

@@ -486,6 +486,19 @@ def test_hooks_and_project_lifecycle(
     )
     check(r_scancel_safe == {"decision": "allow"}, "PreToolUse allows ownership-verified `cluster_ctl.py slurm-cancel`")
 
+    prot_cfg = json.loads(Path(mock_slurm_allow_env["AUTO_RESEARCH_CLUSTER_CONFIG"]).read_text(encoding="utf-8"))
+    prot_cfg["scheduler"]["protect_slurm_allocations"] = True
+    prot_path = Path(mock_slurm_allow_env["AUTO_RESEARCH_CLUSTER_CONFIG"]).with_name("cluster.protect.json")
+    prot_path.write_text(json.dumps(prot_cfg), encoding="utf-8")
+    prot_env = {**mock_slurm_allow_env, "AUTO_RESEARCH_CLUSTER_CONFIG": str(prot_path)}
+    for cancel_cmd in ("scancel 12345", "python3 scripts/cluster_ctl.py slurm-cancel --job-id 12345"):
+        r_prot = run_json_hook(
+            PRE_HOOK,
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": cancel_cmd}}, "cwd": cwd_str},
+            prot_env,
+        )
+        check(r_prot.get("decision") == "deny", f"PreToolUse hard-blocks `{cancel_cmd}` when protect_slurm_allocations=true")
+
     r_pkill_u = run_json_hook(
         PRE_HOOK,
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -u labacct7 python"}}, "cwd": cwd_str},

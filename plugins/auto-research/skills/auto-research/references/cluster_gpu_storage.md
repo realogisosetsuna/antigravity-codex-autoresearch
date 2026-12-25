@@ -14,8 +14,8 @@ python3 "$HUB/scripts/cluster_ctl.py" recommend-gpus --count 1 --min-free-gb 50
 
 在 `login01` 先读 `$HUB/../docs/USER_LONG_TERM_STANDING_ORDERS.md` 和 `$HUB/../docs/SINGLE_ACCOUNT_DUAL_SLURM_GUIDE.md`。同一账号可以调度两套集群，作业 ID 和配额互相独立。以长期指令中的实际授权、占卡上限和在途作业为准，不得因队列还有空位而扩卡。
 
-- **DemoCluster-A** 使用默认 `/usr/bin` 环境，`MaxSubmit=10`。在 `temp/gpu08` 或 `ai` 使用 `--exclusive` 整机申请，禁止 `--gres` 和 `-G`。每个 `temp` 作业最多两小时，使用不含 `hpcuser` 的中性任务名。按当前长期指令维持已有保留，使用可恢复检查点衔接，只有整轮停止或目标全部完成时才撤销相应的排队续作。
-- **DemoCluster-I** 使用 `ai`，`MaxSubmit=5`。所有查询、提交、轮询和撤单都用 `(source /usr/local/slurm.secondary/env.sh && ...)` 包裹。必须传 `--gres=gpu:a800:<N>`。按卡切分时省略 `--exclusive` 和 `--gpus`，不要用物理卡号覆盖 cgroup 设置的 `CUDA_VISIBLE_DEVICES`。私有队列只显示部分作业，用节点 `CfgTRES` 减去 `AllocTRES` 检查实际余量。
+- **DemoCluster-A** 使用默认 `/usr/bin` 环境，`MaxSubmit=10`。在 `temp/gpu08` 或 `ai` 使用 `--exclusive` 整机申请，禁止 `--gres` 和 `-G`。每个 `temp` 作业最多两小时，使用不含 `hpcuser` 的中性任务名。始终维持已有节点续接保卡链，严禁释放任何已占到的 Slurm 作业。
+- **DemoCluster-I** 使用 `ai`，`MaxSubmit=5`。所有查询、提交和轮询都用 `(source /usr/local/slurm.secondary/env.sh && ...)` 包裹。必须传 `--gres=gpu:a800:<N>`，并以长生命周期占位作业持有分配、用 `srun --overlap --jobid=<ID>` 挂载内层 GPU 任务；跨课题腾换算力时只清空内层业务子进程并移交存活 `JobID`，严禁取消外层 Slurm 作业。按卡切分时省略 `--exclusive` 和 `--gpus`，不要用物理卡号覆盖 cgroup 设置的 `CUDA_VISIBLE_DEVICES`。私有队列只显示部分作业，用节点 `CfgTRES` 减去 `AllocTRES` 检查实际余量。
 
 ```bash
 (source /usr/local/slurm.secondary/env.sh && python3 "$HUB/scripts/cluster_ctl.py" status)

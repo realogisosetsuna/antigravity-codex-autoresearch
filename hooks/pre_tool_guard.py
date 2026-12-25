@@ -50,6 +50,7 @@ def build_guard_context() -> dict[str, Any]:
     reserve_svc = str(reserve_cfg.get("service_name") or "").strip()
     sched_cfg = cfg.get("scheduler") or {}
     slurm_policy = str(sched_cfg.get("slurm_submit_policy") or "force_ask").strip().lower()
+    protect_slurm = bool(sched_cfg.get("protect_slurm_allocations", False))
     job_prefix = str(sched_cfg.get("job_name_prefix") or f"{prof.owner_tag}_").strip()
 
     user_name = ws.name
@@ -89,6 +90,7 @@ def build_guard_context() -> dict[str, Any]:
         "cred_file": cred_file,
         "reserve_svc": reserve_svc,
         "slurm_policy": slurm_policy,
+        "protect_slurm": protect_slurm,
         "job_prefix": job_prefix,
         "roots": roots,
     }
@@ -415,7 +417,18 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                               "--consumer auto_research --gpus <IDs> only after all tasks finish.",
                 }
 
-    # 3. Slurm submission & ownership-verified cancellation policy
+    # 3. Slurm submission & allocation protection / ownership-verified cancellation policy
+    if ctx.get("protect_slurm") and re.search(r"(^|[;&|()\s])scancel\b|\bslurm-cancel\b", s):
+        return {
+            "decision": "deny",
+            "reason": (
+                "Blocked by Slurm Allocation Protection Policy (scheduler.protect_slurm_allocations=true): "
+                "NEVER cancel or release an acquired/queued Slurm job allocation! Even when vacating or handing over "
+                "GPUs to another session/project, clear or terminate ONLY the inner GPU worker processes running inside "
+                "the live allocation and pass the surviving Slurm JobID (`srun --overlap --jobid=<ID>`) to the target session."
+            ),
+        }
+
     if re.search(r"(^|[;&|()\s])scancel\b", s) and "cluster_ctl.py" not in s:
         policy = ctx["slurm_policy"]
         if policy == "allow" and prof.isolated_mode:
