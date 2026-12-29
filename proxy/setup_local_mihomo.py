@@ -65,15 +65,19 @@ UPSTREAM_HTTP_PROXY = str(MIHOMO_CFG.get("upstream_http_proxy") or "").strip()
 EXTRA_EXCLUDE_FILTER = str(MIHOMO_CFG.get("extra_exclude_filter") or "").strip()
 
 REGION_PATTERNS: dict[str, str] = {
+    "na": r"(?i)(美国|US|United States|America|加拿大|CA|Canada)",
+    "us": r"(?i)(美国|US|United States|America)",
     "jp": r"(?i)(日本|JP|Japan|东京|大阪|Tokyo|Osaka)",
     "sg": r"(?i)(新加坡|狮城|SG|Singapore)",
-    "us": r"(?i)(美国|US|United States|America)",
     "tw": r"(?i)(台湾|台北|TW|Taiwan)",
 }
 
+# Strictly block all Antigravity/OpenAI unsupported or geo-restricted regions (HK, RU, EEA/EU, UK, UA, TR, AR, IN, AU)
+# plus non-routing info/download/free entries; allow <=2x IEPL dedicated lines (exclude >=3x high-multiplier nodes).
 LOW_MULT_EXCLUDE = (
-    r"(?i)(香港|HK|俄罗斯|RU|下载专用|免费|剩余|到期|官网|套餐|重置|群|"
-    r"x1[.][1-9]|x[2-9]|x[1-9][0-9]|[2-9]x|[1-9][0-9]x)"
+    r"(?i)(香港|HK|俄罗斯|RU|英国|UK|GB|Britain|德国|DE|Germany|法国|FR|France|荷兰|NL|"
+    r"乌克兰|UA|土耳其|TR|阿根廷|AR|印度|IN|澳大利亚|AU|下载专用|免费|剩余|到期|官网|套餐|重置|群|"
+    r"x[3-9]|x[1-9][0-9]|[3-9]x|[1-9][0-9]x)"
 )
 
 HEALTHCHECK_URL = "https://api.openai.com/v1/models"
@@ -237,10 +241,13 @@ def extract_provider_dns_block(provider_file: Path, gw: tuple[str, int] | None =
             "dns:",
             "  enable: true",
             "  ipv6: false",
+            "  cache-algorithm: arc",
             "  default-nameserver:",
             "    - 114.114.114.114",
             "  nameserver:",
             '    - "https://223.5.5.5/dns-query#HPC-GATEWAY"',
+            '    - "https://1.12.12.12/dns-query#HPC-GATEWAY"',
+            '    - "https://doh.pub/dns-query#HPC-GATEWAY"',
         ]
     else:
         default_dns_lines = [
@@ -380,11 +387,9 @@ def build_sticky_groups_and_rules(
     eff_exclude = f"{LOW_MULT_EXCLUDE[:-1]}|{EXTRA_EXCLUDE_FILTER})" if EXTRA_EXCLUDE_FILTER else LOW_MULT_EXCLUDE
     if not cross_region_fallback:
         groups_yaml = f"""proxy-groups:
-  # Pure single-region sticky pool ({region_upper} <=1x only):
-  # - Zero background probes to other countries (prevents multi-country dashboard noise & Google region drift)
-  # - Probes actual AI TLS endpoint ({HEALTHCHECK_URL}) so nodes that pass gstatic ping but drop AI TLS are excluded
-  # - High hysteresis (`tolerance: {tolerance_ms}` ms) + `interval: {interval_sec}` s switches ONLY when the
-  #   current node fails or degrades by >{tolerance_ms}ms relative to another healthy {region_upper} node.
+  # Pure sticky pool ({region_upper}, strictly Antigravity+OpenAI supported regions only):
+  # - High hysteresis (`tolerance: {tolerance_ms}` ms) + `interval: {interval_sec}` s + `max-failed-times: 5`
+  #   prevents frequent node switching; switches ONLY when the current node truly fails or degrades by >{tolerance_ms}ms.
   - name: "AI-PROXY"
     type: url-test
     use:
@@ -394,7 +399,7 @@ def build_sticky_groups_and_rules(
     url: "{HEALTHCHECK_URL}"
     interval: {interval_sec}
     tolerance: {tolerance_ms}
-    max-failed-times: 2
+    max-failed-times: 5
     lazy: false"""
     else:
         groups_yaml = f"""proxy-groups:
@@ -405,6 +410,7 @@ def build_sticky_groups_and_rules(
       - "OVERSEAS-EMERGENCY"
     url: "{HEALTHCHECK_URL}"
     interval: {interval_sec}
+    max-failed-times: 5
     lazy: false
 
   - name: "{region_upper}-STICKY"
@@ -416,18 +422,19 @@ def build_sticky_groups_and_rules(
     url: "{HEALTHCHECK_URL}"
     interval: {interval_sec}
     tolerance: {tolerance_ms}
-    max-failed-times: 2
+    max-failed-times: 5
     lazy: false
 
   - name: "OVERSEAS-EMERGENCY"
     type: url-test
     use:
       - {provider_name}
-    filter: '(?i)(日本|JP|新加坡|SG|美国|US|台湾|TW|韩国|KR)'
-    exclude-filter: '(?i)(香港|HK|俄罗斯|RU|下载专用|免费|剩余|到期|官网|套餐|重置|群)'
+    filter: '(?i)(美国|US|加拿大|CA|台湾|TW|新加坡|SG|日本|JP|韩国|KR)'
+    exclude-filter: '{eff_exclude}'
     url: "{HEALTHCHECK_URL}"
     interval: {interval_sec}
     tolerance: {tolerance_ms}
+    max-failed-times: 5
     lazy: true"""
 
     return f"""{groups_yaml}
@@ -473,6 +480,7 @@ bind-address: "127.0.0.1"
 mode: rule
 log-level: warning
 ipv6: false
+unified-delay: true
 external-controller: "127.0.0.1:{CTRL_PORT}"
 secret: {yaml_quote(secret)}
 
@@ -517,6 +525,7 @@ bind-address: "127.0.0.1"
 mode: rule
 log-level: warning
 ipv6: false
+unified-delay: true
 external-controller: "127.0.0.1:{CTRL_PORT}"
 secret: {yaml_quote(secret)}
 
@@ -970,6 +979,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
     sync_provider_dns(mihomo_bin, quiet_unchanged=True)
     try:
         q_url = urllib.parse.quote(HEALTHCHECK_URL, safe="")
+        if args.cross_region_fallback:
+            controller_request(secret, f"/group/{args.region.upper()}-STICKY/delay?timeout=5000&url={q_url}")
         controller_request(secret, f"/group/AI-PROXY/delay?timeout=5000&url={q_url}")
     except Exception:
         time.sleep(2.0)
