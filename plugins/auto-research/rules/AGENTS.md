@@ -21,7 +21,7 @@ Apply these rules in the hub and in projects with `RESEARCH_GOAL.json` or `RESEA
 ## 3. Shared-account isolation
 
 - With isolation enabled, keep files, configs, caches, logs and checkpoints in the isolated workspace. Compute jobs use per-job scratch as described below. Never write in shared `/HOME/<acct>` or sibling users' directories. Keep SSH, API, OAuth and subscription secrets out of output, arguments and logs.
-- Never run `pkill -u`, `killall`, `scancel -u`, unisolated `tmux kill-server` or shared `systemctl --user`. Use the private `tmux -L hpcuser_ar` server. Never cancel or release an acquired Slurm job allocation or standby continuation chain (`protect_slurm_allocations=true`): when vacating or transferring GPUs between sessions or projects, clear only the inner GPU worker processes inside the live allocation and hand over the surviving `JobID` (`srun --overlap --jobid=<ID>`).
+- Never run `pkill -u`, `killall`, `scancel -u`, unisolated `tmux kill-server` or shared `systemctl --user`. Use the private `tmux -L hpcuser_ar` server. Never cancel or release any permanent/`UNLIMITED` Slurm allocation or protected `ai` partition holder (`protect_slurm_allocations="permanent_only"`, `protected_slurm_partitions=["ai"]`): when vacating or transferring GPUs between sessions or projects, clear only the inner GPU worker processes inside the live allocation and hand over the surviving `JobID` (`srun --overlap --jobid=<ID>`).
 
 ## 4. GPU scheduling
 

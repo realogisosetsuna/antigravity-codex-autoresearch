@@ -39,6 +39,19 @@ LOG_FILE = private_root() / "logs" / "hooks.log"
 ALLOW_DECISION: dict[str, Any] = {"decision": "allow"}
 
 
+def normalize_protect_slurm_mode(raw: Any) -> str:
+    if raw is True:
+        return "all"
+    if raw is False or raw is None:
+        return "none"
+    val = str(raw).strip().lower()
+    if val in ("true", "all", "always", "1"):
+        return "all"
+    if val in ("permanent_only", "permanent", "unlimited_only"):
+        return "permanent_only"
+    return "none"
+
+
 def build_guard_context() -> dict[str, Any]:
     cfg, _ = load_cluster_config()
     prof = RuntimeProfile(cfg)
@@ -50,7 +63,16 @@ def build_guard_context() -> dict[str, Any]:
     reserve_svc = str(reserve_cfg.get("service_name") or "").strip()
     sched_cfg = cfg.get("scheduler") or {}
     slurm_policy = str(sched_cfg.get("slurm_submit_policy") or "force_ask").strip().lower()
-    protect_slurm = bool(sched_cfg.get("protect_slurm_allocations", False))
+    protect_slurm_mode = normalize_protect_slurm_mode(sched_cfg.get("protect_slurm_allocations", False))
+    protected_slurm_partitions = tuple(
+        str(p).strip() for p in (sched_cfg.get("protected_slurm_partitions") or []) if str(p).strip()
+    )
+    protected_slurm_job_ids = frozenset(
+        str(j).strip() for j in (sched_cfg.get("protected_slurm_job_ids") or []) if str(j).strip()
+    )
+    protected_slurm_env_patterns = tuple(
+        str(p).strip() for p in (sched_cfg.get("protected_slurm_env_patterns") or []) if str(p).strip()
+    )
     job_prefix = str(sched_cfg.get("job_name_prefix") or f"{prof.owner_tag}_").strip()
 
     user_name = ws.name
@@ -90,7 +112,10 @@ def build_guard_context() -> dict[str, Any]:
         "cred_file": cred_file,
         "reserve_svc": reserve_svc,
         "slurm_policy": slurm_policy,
-        "protect_slurm": protect_slurm,
+        "protect_slurm_mode": protect_slurm_mode,
+        "protected_slurm_partitions": protected_slurm_partitions,
+        "protected_slurm_job_ids": protected_slurm_job_ids,
+        "protected_slurm_env_patterns": protected_slurm_env_patterns,
         "job_prefix": job_prefix,
         "roots": roots,
     }
@@ -418,16 +443,95 @@ def check_shell_command(cmd: str, cwd: str, ctx: dict[str, Any]) -> dict[str, An
                 }
 
     # 3. Slurm submission & allocation protection / ownership-verified cancellation policy
-    if ctx.get("protect_slurm") and re.search(r"(^|[;&|()\s])scancel\b|\bslurm-cancel\b", s):
-        return {
-            "decision": "deny",
-            "reason": (
-                "Blocked by Slurm Allocation Protection Policy (scheduler.protect_slurm_allocations=true): "
-                "NEVER cancel or release an acquired/queued Slurm job allocation! Even when vacating or handing over "
-                "GPUs to another session/project, clear or terminate ONLY the inner GPU worker processes running inside "
-                "the live allocation and pass the surviving Slurm JobID (`srun --overlap --jobid=<ID>`) to the target session."
-            ),
-        }
+    protect_mode = ctx.get("protect_slurm_mode", "none")
+    prot_parts: tuple[str, ...] = ctx.get("protected_slurm_partitions") or ()
+    prot_jids: frozenset[str] = ctx.get("protected_slurm_job_ids") or frozenset()
+    prot_envs: tuple[str, ...] = ctx.get("protected_slurm_env_patterns") or ()
+
+    if re.search(r"(^|[;&|()\s])scancel\b|\bslurm-cancel\b", s):
+        if protect_mode == "all":
+            return {
+                "decision": "deny",
+                "reason": (
+                    "Blocked by Slurm Allocation Protection Policy (scheduler.protect_slurm_allocations=true): "
+                    "NEVER cancel or release an acquired/queued Slurm job allocation! Even when vacating or handing over "
+                    "GPUs to another session/project, clear or terminate ONLY the inner GPU worker processes running inside "
+                    "the live allocation and pass the surviving Slurm JobID (`srun --overlap --jobid=<ID>`) to the target session."
+                ),
+            }
+
+        has_selective_guard = (
+            protect_mode == "permanent_only" or bool(prot_parts) or bool(prot_jids) or bool(prot_envs)
+        )
+        if has_selective_guard:
+            for env_pat in prot_envs:
+                if env_pat and env_pat in s:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Blocked by Permanent Slurm Allocation Protection Policy: Cancelling Slurm jobs inside "
+                            f"protected permanent cluster environment (`{env_pat}`) is strictly prohibited."
+                        ),
+                    }
+            if "cluster_ctl.py" not in s or "slurm-cancel" not in s:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Blocked by Permanent Slurm Allocation Protection Policy: Raw `scancel` is prohibited when "
+                        "permanent/partition job protection is active. Use `python3 scripts/cluster_ctl.py slurm-cancel "
+                        "--job-id <ID>` on non-protected temporary jobs only."
+                    ),
+                }
+            target_jids = re.findall(r"--job-id(?:=|\s+)([0-9]+)\b", s)
+            if not target_jids:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Blocked by Permanent Slurm Allocation Protection Policy: `slurm-cancel` requires explicit "
+                        "numeric `--job-id <ID>` arguments so permanent job protection can be verified before execution."
+                    ),
+                }
+            for jid in target_jids:
+                if jid in prot_jids:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Blocked by Permanent Slurm Allocation Protection Policy: Slurm job `{jid}` is a "
+                            f"permanently protected allocation (`scheduler.protected_slurm_job_ids`) and must NEVER be cancelled."
+                        ),
+                    }
+                if shutil.which("scontrol"):
+                    try:
+                        r_ctl = subprocess.run(
+                            ["scontrol", "show", "job", "-o", jid],
+                            capture_output=True,
+                            text=True,
+                            timeout=4,
+                        )
+                        if r_ctl.returncode == 0 and r_ctl.stdout.strip():
+                            out_ctl = r_ctl.stdout.strip()
+                            m_pt = re.search(r"\bPartition=(\S+)", out_ctl)
+                            m_tl = re.search(r"\bTimeLimit=(\S+)", out_ctl)
+                            part_val = m_pt.group(1) if m_pt else ""
+                            tl_val = m_tl.group(1) if m_tl else ""
+                            if part_val in prot_parts:
+                                return {
+                                    "decision": "deny",
+                                    "reason": (
+                                        f"Blocked by Permanent Slurm Allocation Protection Policy: Job `{jid}` is in "
+                                        f"protected partition `{part_val}` (`scheduler.protected_slurm_partitions`)."
+                                    ),
+                                }
+                            if protect_mode == "permanent_only" and tl_val.upper() in ("UNLIMITED", "INFINITE"):
+                                return {
+                                    "decision": "deny",
+                                    "reason": (
+                                        f"Blocked by Permanent Slurm Allocation Protection Policy: Job `{jid}` has "
+                                        f"`TimeLimit={tl_val}` and must NEVER be cancelled."
+                                    ),
+                                }
+                    except Exception:
+                        pass
 
     if re.search(r"(^|[;&|()\s])scancel\b", s) and "cluster_ctl.py" not in s:
         policy = ctx["slurm_policy"]

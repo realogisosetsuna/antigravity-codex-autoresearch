@@ -962,16 +962,75 @@ def cmd_slurm_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_slurm_cancel(args: argparse.Namespace) -> int:
-    if bool((CLUSTER_CFG.get("scheduler") or {}).get("protect_slurm_allocations", False)):
-        print(
+def _normalize_protect_slurm_mode(raw: Any) -> str:
+    if raw is True:
+        return "all"
+    if raw is False or raw is None:
+        return "none"
+    val = str(raw).strip().lower()
+    if val in ("true", "all", "always", "1"):
+        return "all"
+    if val in ("permanent_only", "permanent", "unlimited_only"):
+        return "permanent_only"
+    return "none"
+
+
+def check_slurm_job_protection(job_id: str, sched_cfg: dict[str, Any]) -> tuple[bool, str]:
+    """Return (is_protected, reason) according to scheduler permanent/partition protection settings."""
+    mode = _normalize_protect_slurm_mode(sched_cfg.get("protect_slurm_allocations", False))
+    if mode == "all":
+        return (
+            True,
             "Refused by Slurm Allocation Protection Policy (scheduler.protect_slurm_allocations=true): "
             "Never cancel or release an acquired/queued Slurm job allocation! Clear/stop ONLY the inner GPU worker "
             "processes running inside the job and hand over the live Slurm JobID to the target session.",
-            file=sys.stderr,
         )
-        return 2
+    prot_jids = {str(x).strip() for x in (sched_cfg.get("protected_slurm_job_ids") or []) if str(x).strip()}
+    prot_parts = {str(x).strip() for x in (sched_cfg.get("protected_slurm_partitions") or []) if str(x).strip()}
+    if job_id in prot_jids:
+        return (
+            True,
+            f"Refused by Permanent Slurm Allocation Protection Policy: Job `{job_id}` is listed in "
+            f"`scheduler.protected_slurm_job_ids` and must NEVER be cancelled.",
+        )
+    if (mode == "permanent_only" or prot_parts) and shutil.which("scontrol"):
+        try:
+            r = subprocess.run(
+                ["scontrol", "show", "job", "-o", str(job_id)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                txt = r.stdout.strip()
+                m_pt = re.search(r"\bPartition=(\S+)", txt)
+                m_tl = re.search(r"\bTimeLimit=(\S+)", txt)
+                part_val = m_pt.group(1) if m_pt else ""
+                tl_val = m_tl.group(1) if m_tl else ""
+                if part_val in prot_parts:
+                    return (
+                        True,
+                        f"Refused by Permanent Slurm Allocation Protection Policy: Job `{job_id}` belongs to "
+                        f"protected partition `{part_val}` (`scheduler.protected_slurm_partitions`).",
+                    )
+                if mode == "permanent_only" and tl_val.upper() in ("UNLIMITED", "INFINITE"):
+                    return (
+                        True,
+                        f"Refused by Permanent Slurm Allocation Protection Policy: Job `{job_id}` has "
+                        f"`TimeLimit={tl_val}` and must NEVER be cancelled.",
+                    )
+        except Exception as exc:
+            return True, f"Refused to cancel `{job_id}`: failed to verify job metadata via `scontrol` ({exc})."
+    return False, ""
+
+
+def cmd_slurm_cancel(args: argparse.Namespace) -> int:
     jid = str(args.job_id).strip()
+    sched_cfg = CLUSTER_CFG.get("scheduler") or {}
+    is_prot, prot_msg = check_slurm_job_protection(jid, sched_cfg)
+    if is_prot:
+        print(prot_msg, file=sys.stderr)
+        return 2
     owned, msg = verify_slurm_job_ownership(jid)
     if not owned:
         print(msg, file=sys.stderr)

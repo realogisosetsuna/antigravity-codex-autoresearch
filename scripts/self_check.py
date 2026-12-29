@@ -499,6 +499,32 @@ def test_hooks_and_project_lifecycle(
         )
         check(r_prot.get("decision") == "deny", f"PreToolUse hard-blocks `{cancel_cmd}` when protect_slurm_allocations=true")
 
+    perm_cfg = json.loads(Path(mock_slurm_allow_env["AUTO_RESEARCH_CLUSTER_CONFIG"]).read_text(encoding="utf-8"))
+    perm_cfg["scheduler"]["protect_slurm_allocations"] = "permanent_only"
+    perm_cfg["scheduler"]["protected_slurm_partitions"] = ["ai"]
+    perm_cfg["scheduler"]["protected_slurm_job_ids"] = ["99001", "99002"]
+    perm_cfg["scheduler"]["protected_slurm_env_patterns"] = ["slurm.permanent"]
+    perm_path = Path(mock_slurm_allow_env["AUTO_RESEARCH_CLUSTER_CONFIG"]).with_name("cluster.perm_protect.json")
+    perm_path.write_text(json.dumps(perm_cfg), encoding="utf-8")
+    perm_env = {**mock_slurm_allow_env, "AUTO_RESEARCH_CLUSTER_CONFIG": str(perm_path)}
+    for denied_perm_cmd in (
+        "scancel 12345",
+        "python3 scripts/cluster_ctl.py slurm-cancel --job-id 99001",
+        "(source /opt/slurm.permanent/env.sh && python3 scripts/cluster_ctl.py slurm-cancel --job-id 12345)",
+    ):
+        r_perm_deny = run_json_hook(
+            PRE_HOOK,
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": denied_perm_cmd}}, "cwd": cwd_str},
+            perm_env,
+        )
+        check(r_perm_deny.get("decision") == "deny", f"PreToolUse permanent_only blocks `{denied_perm_cmd}`")
+    r_perm_temp_ok = run_json_hook(
+        PRE_HOOK,
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 scripts/cluster_ctl.py slurm-cancel --job-id 12345"}}, "cwd": cwd_str},
+        perm_env,
+    )
+    check(r_perm_temp_ok == {"decision": "allow"}, "PreToolUse permanent_only allows non-protected temp `cluster_ctl.py slurm-cancel`")
+
     r_pkill_u = run_json_hook(
         PRE_HOOK,
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -u labacct7 python"}}, "cwd": cwd_str},
