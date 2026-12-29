@@ -67,18 +67,17 @@ UPSTREAM_HTTP_PROXY = str(MIHOMO_CFG.get("upstream_http_proxy") or "").strip()
 EXTRA_EXCLUDE_FILTER = str(MIHOMO_CFG.get("extra_exclude_filter") or "").strip()
 
 REGION_PATTERNS: dict[str, str] = {
-    "na": r"(?i)(美国|US|United States|America|加拿大|CA|Canada)",
-    "us": r"(?i)(美国|US|United States|America)",
     "jp": r"(?i)(日本|JP|Japan|东京|大阪|Tokyo|Osaka)",
+    "us": r"(?i)(美国|US|United States|America)",
     "sg": r"(?i)(新加坡|狮城|SG|Singapore)",
     "tw": r"(?i)(台湾|台北|TW|Taiwan)",
 }
 
-# Strictly block all Antigravity/OpenAI unsupported or geo-restricted regions (HK, RU, EEA/EU, UK, UA, TR, AR, IN, AU)
+# Strictly block all Antigravity/OpenAI unsupported or geo-restricted regions (HK, RU, CA, EEA/EU, UK, KR, UA, TR, AR, IN, AU)
 # plus non-routing info/download/free entries; allow <=2x IEPL dedicated lines (exclude >=3x high-multiplier nodes).
 LOW_MULT_EXCLUDE = (
-    r"(?i)(香港|HK|俄罗斯|RU|英国|UK|GB|Britain|德国|DE|Germany|法国|FR|France|荷兰|NL|"
-    r"乌克兰|UA|土耳其|TR|阿根廷|AR|印度|IN|澳大利亚|AU|下载专用|免费|剩余|到期|官网|套餐|重置|群|"
+    r"(?i)(香港|HK|俄罗斯|RU|加拿大|CA|Canada|英国|UK|GB|Britain|德国|DE|Germany|法国|FR|France|荷兰|NL|"
+    r"韩国|KR|乌克兰|UA|土耳其|TR|阿根廷|AR|印度|IN|澳大利亚|AU|下载专用|免费|剩余|到期|官网|套餐|重置|群|"
     r"x[3-9]|x[1-9][0-9]|[3-9]x|[1-9][0-9]x)"
 )
 
@@ -473,47 +472,79 @@ def pre_resolve_provider_entries(provider_file: Path, gw: tuple[str, int] | None
         if not domains_by_resolver:
             return None, False
 
-        resolved_map: dict[str, str] = {}
+        resolved_map: dict[str, list[str]] = {}
+        all_pool_ips: list[str] = []
         gw_host, gw_port = gw
         for (dhost, dport), doms in domains_by_resolver.items():
-            with socket.create_connection((gw_host, gw_port), timeout=4.0) as sock:
-                sock.settimeout(4.0)
-                sock.sendall(f"CONNECT {dhost}:{dport} HTTP/1.1\r\nHost: {dhost}:{dport}\r\n\r\n".encode("ascii"))
-                hdr = b""
-                while b"\r\n\r\n" not in hdr:
-                    chunk = sock.recv(512)
-                    if not chunk:
-                        break
-                    hdr += chunk
-                if b" 200 " not in hdr.splitlines()[0]:
-                    continue
-                for dom in doms:
-                    sock.sendall(_build_tcp_dns_a_query(dom))
-                    rlen_b = sock.recv(2)
-                    if len(rlen_b) < 2:
-                        break
-                    rlen = struct.unpack("!H", rlen_b)[0]
-                    rbuf = b""
-                    while len(rbuf) < rlen:
-                        part = sock.recv(rlen - len(rbuf))
-                        if not part:
-                            break
-                        rbuf += part
-                    ips = _parse_dns_a_response(rbuf)
-                    if ips:
-                        resolved_map[dom] = ips[0]
+            # Query twice across separate TCP DNS sessions so round-robin domestic entry IPs are captured
+            for _round in range(2):
+                with contextlib.suppress(Exception):
+                    with socket.create_connection((gw_host, gw_port), timeout=4.0) as sock:
+                        sock.settimeout(4.0)
+                        sock.sendall(f"CONNECT {dhost}:{dport} HTTP/1.1\r\nHost: {dhost}:{dport}\r\n\r\n".encode("ascii"))
+                        hdr = b""
+                        while b"\r\n\r\n" not in hdr:
+                            chunk = sock.recv(512)
+                            if not chunk:
+                                break
+                            hdr += chunk
+                        if b" 200 " not in hdr.splitlines()[0]:
+                            continue
+                        for dom in doms:
+                            sock.sendall(_build_tcp_dns_a_query(dom))
+                            rlen_b = sock.recv(2)
+                            if len(rlen_b) < 2:
+                                break
+                            rlen = struct.unpack("!H", rlen_b)[0]
+                            rbuf = b""
+                            while len(rbuf) < rlen:
+                                part = sock.recv(rlen - len(rbuf))
+                                if not part:
+                                    break
+                                rbuf += part
+                            for ip in _parse_dns_a_response(rbuf):
+                                cur = resolved_map.setdefault(dom, [])
+                                if ip not in cur:
+                                    cur.append(ip)
+                                if ip not in all_pool_ips:
+                                    all_pool_ips.append(ip)
 
         if not resolved_map:
             return None, False
 
+        # Rank discovered entry IPs by actual Squid CONNECT latency so the lowest-latency local entry IP is primary
+        ip_rtt: dict[str, float] = {}
+        for ip in all_pool_ips[:4]:
+            t0 = time.perf_counter()
+            try:
+                with socket.create_connection((gw_host, gw_port), timeout=2.0) as s2:
+                    s2.settimeout(2.0)
+                    s2.sendall(f"CONNECT {ip}:14005 HTTP/1.1\r\nHost: {ip}:14005\r\n\r\n".encode("ascii"))
+                    line = s2.recv(128).decode("latin1", errors="replace").splitlines()[0]
+                    if " 200 " in line:
+                        ip_rtt[ip] = (time.perf_counter() - t0) * 1000.0
+            except Exception:
+                pass
+        ranked_pool = sorted(ip_rtt, key=lambda k: ip_rtt[k]) if ip_rtt else all_pool_ips
+
         patched = []
         for p in sub_data["proxies"]:
             if isinstance(p, dict):
-                p2 = dict(p)
-                srv = str(p2.get("server") or "").strip()
+                srv = str(p.get("server") or "").strip()
                 if srv in resolved_map:
-                    p2["server"] = resolved_map[srv]
-                patched.append(p2)
+                    dom_ips = sorted(resolved_map[srv], key=lambda k: ip_rtt.get(k, 9999.0))
+                    # Add top global pool entry IP as secondary domestic entry for multi-entry failover
+                    for cand_ip in ranked_pool[:2]:
+                        if cand_ip not in dom_ips:
+                            dom_ips.append(cand_ip)
+                    for idx, ip_val in enumerate(dom_ips[:2]):
+                        p_copy = dict(p)
+                        p_copy["server"] = ip_val
+                        if idx > 0:
+                            p_copy["name"] = f"{p['name']} [入口{idx + 1}]"
+                        patched.append(p_copy)
+                else:
+                    patched.append(dict(p))
         out_yaml = yaml.safe_dump({"proxies": patched}, allow_unicode=True, sort_keys=False)
         dst = PROVIDER_DIR / "resolved_sub.yaml"
         old_yaml = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
@@ -600,7 +631,7 @@ def build_sticky_groups_and_rules(
     type: url-test
     use:
       - {provider_name}
-    filter: '(?i)(日本|JP|台湾|TW|新加坡|SG|美国|US|加拿大|CA|韩国|KR)'
+    filter: '(?i)(日本|JP|台湾|TW|新加坡|SG|美国|US)'
     exclude-filter: '{eff_exclude}'
     url: "{HEALTHCHECK_URL}"
     expected-status: "200-499"
@@ -637,7 +668,7 @@ def build_sticky_groups_and_rules(
     type: url-test
     use:
       - {provider_name}
-    filter: '(?i)(日本|JP|台湾|TW|新加坡|SG|美国|US|加拿大|CA|韩国|KR)'
+    filter: '(?i)(日本|JP|台湾|TW|新加坡|SG|美国|US)'
     exclude-filter: '{eff_exclude}'
     url: "{OPENAI_HEALTHCHECK_URL}"
     expected-status: "200-499"
@@ -711,7 +742,7 @@ external-controller: "127.0.0.1:{CTRL_PORT}"
 secret: {yaml_quote(secret)}
 
 profile:
-  store-selected: true
+  store-selected: false
 
 {dns_section}
 {proxies_yaml}
@@ -756,7 +787,7 @@ external-controller: "127.0.0.1:{CTRL_PORT}"
 secret: {yaml_quote(secret)}
 
 profile:
-  store-selected: true
+  store-selected: false
 
 {dns_section}
 {proxies_yaml}
