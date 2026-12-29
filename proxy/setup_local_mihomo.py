@@ -21,11 +21,13 @@ import fcntl
 import getpass
 import json
 import os
+import random
 import re
 import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -80,7 +82,8 @@ LOW_MULT_EXCLUDE = (
     r"x[3-9]|x[1-9][0-9]|[3-9]x|[1-9][0-9]x)"
 )
 
-HEALTHCHECK_URL = "https://api.openai.com/v1/models"
+HEALTHCHECK_URL = "https://daily-cloudcode-pa.googleapis.com"
+OPENAI_HEALTHCHECK_URL = "https://api.openai.com/v1/models"
 MAX_LOG_BYTES = 10 * 1024 * 1024
 PAUSE_FLAG_FILE = CONF_DIR / ".manual_stop"
 
@@ -374,6 +377,158 @@ proxies:
     return proxies_yaml, provider_extra_yaml, "HPC-GATEWAY"
 
 
+def _build_tcp_dns_a_query(domain: str) -> bytes:
+    tid = random.randint(1, 65534)
+    header = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(struct.pack("B", len(lbl)) + lbl.encode("ascii") for lbl in domain.strip(".").split(".")) + b"\x00"
+    pkt = header + qname + struct.pack("!HH", 1, 1)
+    return struct.pack("!H", len(pkt)) + pkt
+
+
+def _parse_dns_a_response(resp: bytes) -> list[str]:
+    if len(resp) < 12:
+        return []
+    _, _, qd, an, _, _ = struct.unpack("!HHHHHH", resp[:12])
+    off = 12
+    for _ in range(qd):
+        while off < len(resp) and resp[off] != 0:
+            if (resp[off] & 0xC0) == 0xC0:
+                off += 2
+                break
+            off += 1 + resp[off]
+        else:
+            off += 1
+        off += 4
+    ips: list[str] = []
+    for _ in range(an):
+        if off >= len(resp):
+            break
+        if (resp[off] & 0xC0) == 0xC0:
+            off += 2
+        else:
+            while off < len(resp) and resp[off] != 0:
+                off += 1 + resp[off]
+            off += 1
+        if off + 10 > len(resp):
+            break
+        rtype, _, _, rdlen = struct.unpack("!HHIH", resp[off : off + 10])
+        off += 10
+        rdata = resp[off : off + rdlen]
+        off += rdlen
+        if rtype == 1 and rdlen == 4:
+            ips.append(socket.inet_ntoa(rdata))
+    return ips
+
+
+def pre_resolve_provider_entries(provider_file: Path, gw: tuple[str, int] | None = None) -> tuple[Path | None, bool]:
+    """Pre-resolve private subscription entry domains (e.g. `*.provider.invalid`) to raw IPv4s in `resolved_sub.yaml`.
+
+    Why: When `dialer-proxy: HPC-GATEWAY` (`type: http`) is active, Mihomo passes raw `server:` hostnames in
+    `CONNECT host:port` to the upstream HPC Squid proxy, bypassing Mihomo's `nameserver-policy` private TCP DNS
+    and causing Squid public-DNS timeouts. Writing resolved entry IPs into `resolved_sub.yaml` makes Squid connect
+    directly to the entry IP in ~10ms with 0% DNS timeout.
+    Returns `(resolved_file_or_None, content_changed)`.
+    """
+    if gw is None:
+        gw = detect_upstream_gateway()
+    if gw is None or not provider_file.is_file():
+        return None, False
+    try:
+        import yaml  # type: ignore
+    except Exception:
+        return None, False
+
+    try:
+        raw_txt = provider_file.read_text(encoding="utf-8", errors="replace")
+        sub_data = yaml.safe_load(raw_txt)
+        if not isinstance(sub_data, dict) or not isinstance(sub_data.get("proxies"), list):
+            return None, False
+        ns_pol = ((sub_data.get("dns") or {}).get("nameserver-policy") or {})
+        if not isinstance(ns_pol, dict) or not ns_pol:
+            return None, False
+
+        suffix_resolvers: list[tuple[str, str, int]] = []
+        for pat_key, val in ns_pol.items():
+            candidates = val if isinstance(val, list) else [val]
+            suffix = str(pat_key).lstrip("+.").strip()
+            for c in candidates:
+                m = re.match(r"^tcp://([^:/\s]+):(\d+)", str(c).strip())
+                if suffix and m:
+                    suffix_resolvers.append((suffix, m.group(1), int(m.group(2))))
+                    break
+        if not suffix_resolvers:
+            return None, False
+
+        domains_by_resolver: dict[tuple[str, int], list[str]] = {}
+        for p in sub_data["proxies"]:
+            if not isinstance(p, dict):
+                continue
+            srv = str(p.get("server") or "").strip()
+            for suffix, dhost, dport in suffix_resolvers:
+                if srv.endswith("." + suffix) or srv == suffix:
+                    lst = domains_by_resolver.setdefault((dhost, dport), [])
+                    if srv not in lst:
+                        lst.append(srv)
+                    break
+        if not domains_by_resolver:
+            return None, False
+
+        resolved_map: dict[str, str] = {}
+        gw_host, gw_port = gw
+        for (dhost, dport), doms in domains_by_resolver.items():
+            with socket.create_connection((gw_host, gw_port), timeout=4.0) as sock:
+                sock.settimeout(4.0)
+                sock.sendall(f"CONNECT {dhost}:{dport} HTTP/1.1\r\nHost: {dhost}:{dport}\r\n\r\n".encode("ascii"))
+                hdr = b""
+                while b"\r\n\r\n" not in hdr:
+                    chunk = sock.recv(512)
+                    if not chunk:
+                        break
+                    hdr += chunk
+                if b" 200 " not in hdr.splitlines()[0]:
+                    continue
+                for dom in doms:
+                    sock.sendall(_build_tcp_dns_a_query(dom))
+                    rlen_b = sock.recv(2)
+                    if len(rlen_b) < 2:
+                        break
+                    rlen = struct.unpack("!H", rlen_b)[0]
+                    rbuf = b""
+                    while len(rbuf) < rlen:
+                        part = sock.recv(rlen - len(rbuf))
+                        if not part:
+                            break
+                        rbuf += part
+                    ips = _parse_dns_a_response(rbuf)
+                    if ips:
+                        resolved_map[dom] = ips[0]
+
+        if not resolved_map:
+            return None, False
+
+        patched = []
+        for p in sub_data["proxies"]:
+            if isinstance(p, dict):
+                p2 = dict(p)
+                srv = str(p2.get("server") or "").strip()
+                if srv in resolved_map:
+                    p2["server"] = resolved_map[srv]
+                patched.append(p2)
+        out_yaml = yaml.safe_dump({"proxies": patched}, allow_unicode=True, sort_keys=False)
+        dst = PROVIDER_DIR / "resolved_sub.yaml"
+        old_yaml = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
+        if out_yaml == old_yaml:
+            return dst, False
+        tmp = PROVIDER_DIR / "resolved_sub.yaml.tmp"
+        tmp.write_text(out_yaml, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(dst)
+        os.chmod(dst, 0o600)
+        return dst, True
+    except Exception:
+        return None, False
+
+
 def build_sticky_groups_and_rules(
     provider_name: str,
     region: str,
@@ -397,6 +552,20 @@ def build_sticky_groups_and_rules(
     filter: '{reg_pat}'
     exclude-filter: '{eff_exclude}'
     url: "{HEALTHCHECK_URL}"
+    expected-status: "200-499"
+    interval: {interval_sec}
+    tolerance: {tolerance_ms}
+    max-failed-times: 5
+    lazy: false
+
+  - name: "OPENAI-PROXY"
+    type: url-test
+    use:
+      - {provider_name}
+    filter: '{reg_pat}'
+    exclude-filter: '{eff_exclude}'
+    url: "{OPENAI_HEALTHCHECK_URL}"
+    expected-status: "200-499"
     interval: {interval_sec}
     tolerance: {tolerance_ms}
     max-failed-times: 5
@@ -409,6 +578,7 @@ def build_sticky_groups_and_rules(
       - "{region_upper}-STICKY"
       - "OVERSEAS-EMERGENCY"
     url: "{HEALTHCHECK_URL}"
+    expected-status: "200-499"
     interval: {interval_sec}
     max-failed-times: 5
     lazy: false
@@ -420,6 +590,7 @@ def build_sticky_groups_and_rules(
     filter: '{reg_pat}'
     exclude-filter: '{eff_exclude}'
     url: "{HEALTHCHECK_URL}"
+    expected-status: "200-499"
     interval: {interval_sec}
     tolerance: {tolerance_ms}
     max-failed-times: 5
@@ -429,9 +600,47 @@ def build_sticky_groups_and_rules(
     type: url-test
     use:
       - {provider_name}
-    filter: '(?i)(美国|US|加拿大|CA|台湾|TW|新加坡|SG|日本|JP|韩国|KR)'
+    filter: '(?i)(日本|JP|台湾|TW|新加坡|SG|美国|US|加拿大|CA|韩国|KR)'
     exclude-filter: '{eff_exclude}'
     url: "{HEALTHCHECK_URL}"
+    expected-status: "200-499"
+    interval: {interval_sec}
+    tolerance: {tolerance_ms}
+    max-failed-times: 5
+    lazy: true
+
+  - name: "OPENAI-PROXY"
+    type: fallback
+    proxies:
+      - "{region_upper}-OPENAI-STICKY"
+      - "OPENAI-EMERGENCY"
+    url: "{OPENAI_HEALTHCHECK_URL}"
+    expected-status: "200-499"
+    interval: {interval_sec}
+    max-failed-times: 5
+    lazy: false
+
+  - name: "{region_upper}-OPENAI-STICKY"
+    type: url-test
+    use:
+      - {provider_name}
+    filter: '{reg_pat}'
+    exclude-filter: '{eff_exclude}'
+    url: "{OPENAI_HEALTHCHECK_URL}"
+    expected-status: "200-499"
+    interval: {interval_sec}
+    tolerance: {tolerance_ms}
+    max-failed-times: 5
+    lazy: false
+
+  - name: "OPENAI-EMERGENCY"
+    type: url-test
+    use:
+      - {provider_name}
+    filter: '(?i)(日本|JP|台湾|TW|新加坡|SG|美国|US|加拿大|CA|韩国|KR)'
+    exclude-filter: '{eff_exclude}'
+    url: "{OPENAI_HEALTHCHECK_URL}"
+    expected-status: "200-499"
     interval: {interval_sec}
     tolerance: {tolerance_ms}
     max-failed-times: 5
@@ -454,6 +663,10 @@ rules:
   - DOMAIN-SUFFIX,aliyuncs.com,{domestic_target}
   - DOMAIN-SUFFIX,tsinghua.edu.cn,{domestic_target}
   - DOMAIN-SUFFIX,ustc.edu.cn,{domestic_target}
+  - DOMAIN-SUFFIX,openai.com,OPENAI-PROXY
+  - DOMAIN-SUFFIX,chatgpt.com,OPENAI-PROXY
+  - DOMAIN-SUFFIX,oaistatic.com,OPENAI-PROXY
+  - DOMAIN-SUFFIX,oaiusercontent.com,OPENAI-PROXY
   - MATCH,AI-PROXY
 """
 
@@ -467,10 +680,23 @@ def build_subscription_config(
     cross_region_fallback: bool = False,
 ) -> str:
     gw = detect_upstream_gateway()
-    dns_section = extract_provider_dns_block(PROVIDER_DIR / "main_sub.yaml", gw)
+    main_prov = PROVIDER_DIR / "main_sub.yaml"
+    resolved_file, _ = pre_resolve_provider_entries(main_prov, gw)
+    dns_section = extract_provider_dns_block(main_prov, gw)
     proxies_yaml, prov_extra, dom_target = build_gateway_blocks(gw)
-    tail = build_sticky_groups_and_rules("main_sub", region, tolerance_ms, interval_sec, cross_region_fallback, dom_target)
+    active_provider = "resolved_sub" if resolved_file is not None else "main_sub"
+    tail = build_sticky_groups_and_rules(active_provider, region, tolerance_ms, interval_sec, cross_region_fallback, dom_target)
     prov_extra_block = f"\n{prov_extra}" if prov_extra else ""
+    resolved_provider_block = ""
+    if resolved_file is not None:
+        res_override = '\n    override:\n      dialer-proxy: "HPC-GATEWAY"' if gw else ""
+        resolved_provider_block = f"""
+  resolved_sub:
+    type: file
+    path: ./providers/resolved_sub.yaml{res_override}
+    health-check:
+      enable: false
+"""
     return f"""# Auto-generated 24/7 sticky-{region.upper()} Mihomo config for Antigravity & Codex Auto Research
 # Permissions: 0600 (isolated inside {CONF_DIR})
 
@@ -499,7 +725,7 @@ proxy-providers:
       User-Agent:
         - "Wget/1.21.2"
     health-check:
-      enable: false
+      enable: false{resolved_provider_block}
 
 {tail}"""
 
@@ -608,11 +834,20 @@ def sync_provider_dns(mihomo_bin: Path | None = None, quiet_unchanged: bool = Tr
     if not mihomo_bin:
         return False
     cfg_txt = CONF_FILE.read_text(encoding="utf-8", errors="replace")
-    m_path = re.search(r'^\s+path:\s*"?(\./providers/[^\s"\n]+)"?', cfg_txt, re.M)
-    prov_rel = m_path.group(1) if m_path else "./providers/main_sub.yaml"
-    prov_file = (CONF_DIR / prov_rel).resolve()
+    prov_file = (CONF_DIR / "./providers/main_sub.yaml").resolve()
+    if not prov_file.is_file():
+        m_path = re.search(r'^\s+path:\s*"?(\./providers/[^\s"\n]+)"?', cfg_txt, re.M)
+        prov_rel = m_path.group(1) if m_path else "./providers/main_sub.yaml"
+        prov_file = (CONF_DIR / prov_rel).resolve()
     if not prov_file.is_file():
         return False
+
+    _, resolved_changed = pre_resolve_provider_entries(prov_file)
+    if resolved_changed and "resolved_sub:" in cfg_txt:
+        sec, _ = read_existing_secret_and_url()
+        if sec and is_port_open("127.0.0.1", CTRL_PORT):
+            with contextlib.suppress(Exception):
+                controller_request(sec, "/providers/proxies/resolved_sub", method="PUT")
 
     new_block = extract_provider_dns_block(prov_file)
     pat = re.compile(r"# BEGIN_PROVIDER_DNS\n.*?# END_PROVIDER_DNS", re.S)
@@ -978,10 +1213,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
         pass
     sync_provider_dns(mihomo_bin, quiet_unchanged=True)
     try:
-        q_url = urllib.parse.quote(HEALTHCHECK_URL, safe="")
+        q_agy = urllib.parse.quote(HEALTHCHECK_URL, safe="")
+        q_oa = urllib.parse.quote(OPENAI_HEALTHCHECK_URL, safe="")
         if args.cross_region_fallback:
-            controller_request(secret, f"/group/{args.region.upper()}-STICKY/delay?timeout=5000&url={q_url}")
-        controller_request(secret, f"/group/AI-PROXY/delay?timeout=5000&url={q_url}")
+            controller_request(secret, f"/group/{args.region.upper()}-STICKY/delay?timeout=5000&url={q_agy}")
+            controller_request(secret, f"/group/{args.region.upper()}-OPENAI-STICKY/delay?timeout=5000&url={q_oa}")
+        controller_request(secret, f"/group/AI-PROXY/delay?timeout=5000&url={q_agy}")
+        controller_request(secret, f"/group/OPENAI-PROXY/delay?timeout=5000&url={q_oa}")
     except Exception:
         time.sleep(2.0)
 
